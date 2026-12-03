@@ -417,6 +417,34 @@ fn server_libraries_are_missing_on_the_client() {
 }
 
 #[test]
+fn locals_named_after_server_libraries_are_no_side_guards() {
+    let wrong_side = |source: &str, side: Side| call_messages("fivem/native-wrong-side", source, Some(side), &[]);
+    let none = Vec::<String>::new();
+
+    for source in [
+        // Here `os` is short for "onScreen", the first value World3dToScreen2d returns, not the library.
+        "local os, x, y = World3dToScreen2d(0.0, 0.0, 0.0)\nif os then\n    DrawText(x, y)\nend",
+        "local os = World3dToScreen2d(0.0, 0.0, 0.0)\nprint(os and DrawText(0.0, 0.0))",
+        "local function draw(io)\n    if not io then return end\n    DrawText(0.0, 0.0)\nend\ndraw(true)",
+        "for _, os in ipairs({ true }) do\n    if os then DrawText(0.0, 0.0) end\nend",
+        "local os = true\nlocal onScreen = os\nif onScreen then DrawText(0.0, 0.0) end",
+    ] {
+        assert_eq!(wrong_side(source, Side::Client), none, "the local is no library: {source}");
+    }
+
+    let shared = Side::Shared;
+    assert_eq!(
+        wrong_side("do\n    local os = false\nend\nif os then\n    print(os.time())\nend", shared),
+        none,
+        "the library is tested again once the local is out of scope"
+    );
+    assert_eq!(
+        wrong_side("do\n    local os = false\nend\nif os then\n    print(1)\nelse\n    print(os.time())\nend", shared),
+        ["'os' only exists on the server, but this is code that only runs on the client"]
+    );
+}
+
+#[test]
 fn shared_scripts_use_names_of_one_side_only_where_that_side_runs() {
     let others = [
         (Some(Side::Client), "function GetEmptyBlipCategory() return 12 end"),
