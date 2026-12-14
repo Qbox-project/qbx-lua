@@ -10,12 +10,12 @@
   },
   "format_version": 1,
   "ped_config_flags": {
-    "committed_at": "2024-08-07T19:21:51Z",
+    "committed_at": "2026-11-17T14:55:02Z",
     "count": 464,
     "path": "PED/SetPedConfigFlag.md",
-    "raw_url": "https://raw.githubusercontent.com/citizenfx/natives/f40be993ee911e8382d9ace43cd1a557173319b0/PED/SetPedConfigFlag.md",
+    "raw_url": "https://raw.githubusercontent.com/citizenfx/natives/457405d4838916bb8503d47e65413b10a9944474/PED/SetPedConfigFlag.md",
     "repository": "citizenfx/natives",
-    "revision": "f40be993ee911e8382d9ace43cd1a557173319b0",
+    "revision": "457405d4838916bb8503d47e65413b10a9944474",
     "source_url": "https://docs.fivem.net/natives/?_0x1913FE4CBF41C463"
   }
 }
