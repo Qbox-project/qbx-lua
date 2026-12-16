@@ -9,6 +9,11 @@ mod references;
 const SOURCES: &[&str] =
     &["https://static.cfx.re/natives/natives.json", "https://static.cfx.re/natives/natives_cfx.json"];
 
+/// alloc8or's gta5-nativedb-data, which knows game natives with more parameters than FiveM declares,
+/// as the `float p1` of `SET_VEHICLE_ON_GROUND_PROPERLY`. Only the names and types of those
+/// parameters are taken from it, never its comments.
+const NATIVEDB: &str = "https://raw.githubusercontent.com/alloc8or/gta5-nativedb-data/master/natives.json";
+
 struct Native {
     side: char,
     ns: String,
@@ -55,6 +60,28 @@ fn generate_natives() {
             for (hash, native) in entries.as_object().expect("native map") {
                 add_native(&mut natives, ns, hash, native);
             }
+        }
+    }
+    for native in natives.values_mut() {
+        native.params = mark_optional(&native.params);
+        if let Some(server) = &mut native.server {
+            server.params = mark_optional(&server.params);
+        }
+    }
+    eprintln!("fetching {NATIVEDB}");
+    let body = ureq::get(NATIVEDB).call().expect("request failed").into_string_with_limit();
+    let game: Value = serde_json::from_str(&body).expect("invalid nativedb json");
+    let game_params: BTreeMap<String, &Vec<Value>> = game
+        .as_object()
+        .expect("namespace map")
+        .values()
+        .flat_map(|entries| entries.as_object().expect("native map"))
+        .filter_map(|(hash, native)| Some((hash.to_ascii_uppercase(), native["params"].as_array()?)))
+        .collect();
+    for native in natives.values_mut() {
+        if let Some(params) = game_params.get(&native.hash.to_ascii_uppercase()) {
+            let extra = game_extras(&native.params, params);
+            native.params.extend(extra);
         }
     }
 
@@ -148,11 +175,15 @@ fn add_native(natives: &mut BTreeMap<String, Native>, ns: &str, hash: &str, nati
         let ty = type_of(param);
         if is_pointer(&ty) {
             out_types.push(pointer_type(&ty));
-            if takes_pointer {
+            // The pointer that the wrapper takes is written `&name`, and one it fills itself, which
+            // takes no argument, `*name`, so that the place of each in the call is known.
+            let name = match takes_pointer {
                 // A native that releases the handle it is given does nothing without one.
-                let optional = if consumes_handle(raw_name) { "" } else { "?" };
-                params.push((format!("{param_name}{optional}"), pointer_type(&ty)));
-            }
+                true if consumes_handle(raw_name) => format!("&{param_name}"),
+                true => format!("&{param_name}?"),
+                false => format!("*{param_name}"),
+            };
+            params.push((name, pointer_type(&ty)));
         } else {
             params.push((param_name.clone(), lua_type(&ty)));
         }
@@ -165,6 +196,9 @@ fn add_native(natives: &mut BTreeMap<String, Native>, ns: &str, hash: &str, nati
     let result = native["results"].as_str().unwrap_or("void");
     if result != "void" {
         returns.push(lua_type(result));
+    } else if !out_types.is_empty() {
+        // Tells the values of the pointers from a result of the native.
+        returns.push("void".into());
     }
     returns.extend(out_types);
 
@@ -245,6 +279,55 @@ fn same_signature(a: &Native, b: &Native) -> bool {
     a.returns == b.returns && types(a) == types(b)
 }
 
+/// `params` with the trailing booleans that a call may leave out written `name?`: the Lua wrapper
+/// passes a left-out argument on as nil, which the native reads as false. The first parameter is
+/// never left out, as a call that passes nothing has forgotten what it sets, and neither is a
+/// parameter before one that is no boolean.
+fn mark_optional(params: &[(String, String)]) -> Vec<(String, String)> {
+    let mut params = params.to_vec();
+    // The pointers that the wrapper fills take no argument.
+    let taken: Vec<usize> = (0..params.len()).filter(|&i| !params[i].0.starts_with('*')).collect();
+    for &i in taken.iter().skip(1).rev() {
+        let (name, ty) = &params[i];
+        // The pointer that the wrapper takes as an initial value is optional already, and one taken
+        // without `?` is a handle that the native releases.
+        if name.ends_with('?') {
+            continue;
+        }
+        if ty != "boolean" || name.starts_with('&') {
+            break;
+        }
+        params[i].0.push('?');
+    }
+    params
+}
+
+/// The parameters that the game native takes after the `declared` ones of FiveM, as NativeDB lists
+/// them in `game`, written `+name`: FiveM's Lua wrapper does not pass them, and only
+/// `Citizen.InvokeNative` does. A pointer among them is written `+*name`, as a call has to give it
+/// a `Citizen.PointerValue*` marker.
+fn game_extras(declared: &[(String, String)], game: &[Value]) -> Vec<(String, String)> {
+    let mut extras = Vec::new();
+    for (index, param) in game.iter().enumerate().skip(declared.len()) {
+        let ty = param["type"].as_str().unwrap_or("Any").trim_start_matches("const ");
+        let mut name = sanitize_param(param["name"].as_str().unwrap_or("arg"));
+        let taken = |name: &str| {
+            declared
+                .iter()
+                .chain(&extras)
+                .any(|(other, _)| other.trim_start_matches(['+', '*', '&']).trim_end_matches('?') == name)
+        };
+        if taken(&name) {
+            name = format!("p{index}");
+        }
+        extras.push(match is_pointer(ty) {
+            true => (format!("+*{name}"), pointer_type(ty)),
+            false => (format!("+{name}"), lua_type(ty)),
+        });
+    }
+    extras
+}
+
 /// Mirrors the name mangling of the official FiveM Lua native codegen.
 fn lua_name(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase().replace("0x", "n_0x");
@@ -311,4 +394,42 @@ fn sanitize_param(name: &str) -> String {
 
 fn escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('\r', "").replace('\n', "\\n").replace('\t', " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marked(params: &[(&str, &str)]) -> Vec<String> {
+        let params: Vec<(String, String)> = params.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+        mark_optional(&params).into_iter().map(|(name, _)| name).collect()
+    }
+
+    #[test]
+    fn trailing_booleans_after_the_first_parameter_are_optional() {
+        assert_eq!(marked(&[("ped", "Ped"), ("a", "boolean"), ("b", "boolean")]), ["ped", "a?", "b?"]);
+        assert_eq!(marked(&[("ped", "Ped"), ("n", "integer"), ("a", "boolean")]), ["ped", "n", "a?"]);
+        assert_eq!(marked(&[("ped", "Ped"), ("a", "boolean"), ("n", "integer")]), ["ped", "a", "n"]);
+        assert_eq!(marked(&[("a", "boolean"), ("b", "boolean")]), ["a", "b?"]);
+        assert_eq!(marked(&[("toggle", "boolean")]), ["toggle"], "a call has to pass something");
+        // Pointers: the wrapper fills `*` ones itself, and takes `&` ones without `?` as handles.
+        assert_eq!(marked(&[("x", "number"), ("*z", "boolean"), ("w", "boolean")]), ["x", "*z", "w?"]);
+        assert_eq!(marked(&[("x", "number"), ("a", "boolean"), ("&e?", "Entity")]), ["x", "a?", "&e?"]);
+        assert_eq!(marked(&[("x", "number"), ("&b", "boolean")]), ["x", "&b"]);
+    }
+
+    #[test]
+    fn game_parameters_after_the_declared_ones_are_extras() {
+        let declared = [("vehicle".to_string(), "Vehicle".to_string())];
+        let game: Vec<Value> = serde_json::from_str(
+            r#"[{"type": "Vehicle", "name": "vehicle"}, {"type": "float", "name": "p1"},
+                {"type": "const char*", "name": "vehicle"}, {"type": "Vector3*", "name": "out"}]"#,
+        )
+        .unwrap();
+        let extras = game_extras(&declared, &game);
+        let expected = [("+p1", "number"), ("+p2", "string"), ("+*out", "vector3")];
+        let expected: Vec<(String, String)> = expected.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+        assert_eq!(extras, expected, "a name that is taken is replaced by its position");
+        assert!(game_extras(&declared, &game[..1]).is_empty());
+    }
 }

@@ -42,6 +42,13 @@ Available features depend on the editor's LSP client.
 - Definitions, references and rename for locals, globals and fields, including static string
   keys such as `Config['name']` and supported `---@field` declarations.
 - Hover and definitions for the classes, aliases and enums named in LuaCATS annotations.
+- Hover on a key of a table constructor, as `entities` of `{ entities = {} }`, shows the field it
+  fills, with its description, of the class or table type the table has to be where it is written:
+  a `---@type` local or assignment, a parameter, a `return` under `@return`, or the class that
+  `setmetatable(table, Class)` makes it an instance of. A key that nothing declares shows the type
+  of its value. A value that `setmetatable` makes an instance of a class goes by the class, with the
+  fields the class declares as it declares them, and a value of several classes shows them as a
+  union without one list of their fields.
 - Go to type definition: the `---@class`, `---@alias` or `---@enum` of a value's type, through
   unions, arrays, `table<K, V>` and what a function returns, and the classes an alias of a union
   stands for. Go to implementation: where code sets a field or method, without the `---@field`
@@ -141,10 +148,12 @@ Overloads follow the side of the call, including `IsDuplicityVersion()` and `lib
 guards. Fields and functions set on a table inside such a guard, as ox_lib sets its server
 `lib.notify(playerId, data)`, only reach code of that side. A function `@field` that repeats the name of an unscoped one is another signature of it,
 as in LuaLS, and `---@field (server) Name fun(...)` repeated adds a signature for server calls
-only. Classes, fields, aliases and enums follow the manifest side of the file. Shared files and
-files of an unknown side see both sides. A `side` in a `qbxlint.toml` override gives a side
-to files a loader runs without a manifest entry. Naming a type in a script of a side that only
-the other side declares is reported as `undefined-doc-name`.
+only. Classes, fields, aliases and enums with such an attribute only reach scripts of that side:
+the manifest gives a script its side, and a `side` in a `qbxlint.toml` override gives one to
+files a loader runs without a manifest entry. Shared files and files of an unknown side see both
+sides. A type without an attribute reaches both sides wherever it is declared, since the data it
+describes travels between them through events and callbacks. Naming a type in a script of a side
+that only the other side declares is reported as `undefined-doc-name`.
 
 ## Signatures from several places
 
@@ -189,7 +198,8 @@ print(name) -- string
 Guards are `name`, comparisons with `nil`, `true`, `false`, a string or an integer, `type(name)`
 and `math.type(name)` compared with a name they give, reads from the local, and those joined by
 `and`, `or` and `not`. A read such as `name.job`, `name?.job`, `name[key]` or `name:get()` is only
-true when `name` holds a value, and so are `name?.job == "police"` and `name?.job ~= nil`.
+true when `name` holds a value, and so are `name?.job == "police"`, `name?.job ~= nil` and
+`name?.job == job` for a `job` whose type there has no `nil`.
 They apply to the branches of an `if` or `elseif`, failed ones to the conditions of the `elseif`s
 after them, to the code after an `if` whose other branches all end in `return`, `error(...)`,
 `break` or `goto`, to the body of a `while`, to the right side of `and` and `or`, and to the code
@@ -200,7 +210,21 @@ globals are not narrowed. `assert(value)` also returns its value without `nil` a
 
 A comparison with a literal narrows the local to that literal: inside `if state == "busy" then`, a
 `"active"|"busy"|nil` and a `string` are both `"busy"`, and in the `else` branch the first is
-`"active"|nil`. A comparison with another local narrows by what the type of that local rules out,
+`"active"|nil`. Comparing a field with a literal narrows a union the local holds by the types of
+that field, as lua-language-server does: after `if tab.type ~= "reports" then return end`, a
+`HomeTab|ReportsTab` is the `ReportsTab` that declares `type` as `"reports"`. Where a type declares
+the field with that literal, as `"reports"` or `"reports"|"users"`, the others are left out, even
+one whose alias also lists it, and without such a type those whose field may hold the value are
+left. With [strict](../../docs/reference.md#strict-mode), as TypeScript narrows, every type whose
+field may hold it is left. A field differs from a literal in every type but those that declare it
+as that literal alone. A false field, as in `if not data?.content then`, leaves out the types that
+declare it with a type that is never `nil` or `false`, while one that is optional, a `boolean` or
+not declared there stays. A true field, as in `if data.content then`, leaves out the types that
+declare it as only `nil` or `false` and the [strict classes](../../docs/reference.md#strict-classes)
+that do not declare it: after `if r.ok then`, an `Ok|Err` is the `Ok` whose `ok` is not `false`.
+Any other class that does not declare the field stays, as a table of it may hold more than its
+fields. `data.content ~= nil` reads the same, except that a field declared as `false` stays.
+A comparison with another local narrows by what the type of that local rules out,
 as TypeScript narrows by equality: after `if cam ~= activeCam then return end`, a `number?` is a
 `number` when `activeCam` is one, and a local typed as one literal narrows as that literal does.
 `type(name)` keeps the values of the kind it names. Classes count as tables, and
@@ -309,7 +333,9 @@ it may find any value that a function gives the local, as after
 function that runs it later, as `SetTimeout`, `CreateThread`,
 `AddEventHandler`, `RegisterNetEvent`, `RegisterCommand`, `RegisterNUICallback`,
 `AddStateBagChangeHandler` and `exports` do, gives the locals around it nothing until a call
-yields.
+yields. One that a runtime function runs right away, as `pcall`, `xpcall`, `Citizen.CreateThreadNow`,
+`table.sort` and `string.gsub` do, starts with what the locals hold where it is given, as the guards
+around it tell, and reads what other code gives them only once it yields or calls code that may.
 
 Without [`strict`](../../docs/reference.md#strict-mode), `impossible-comparison` does not rely on
 a guard past a call that may run that code, as any call does but one of a native or of a function of
@@ -376,10 +402,33 @@ table the field is read through, a local copied from one of them or a table buil
 assignment to a key of one that is not known, as `reset(data)`, `data:reset()`, `reset(job)` after
 `local job = data.job`, `clearAll({ data })` or `data[key] = nil`; a call that yields; and a loop
 whose code may do any of these before it starts again. A function does not see what the guards
-around it tell about fields, as it runs later. Other calls are taken to change no field, as
+around it tell about fields, as it runs later, unless a runtime function runs it right away, as
+`pcall` does. Other calls are taken to change no field, as
 TypeScript takes them, although the code of another file may assign the fields of a global, except
 by `impossible-comparison` as [for locals](#locals-that-are-assigned-again), and an assignment to a
 field still has to store a value of the type the field is declared with.
+
+### Globals
+
+A guard on a global, as `if TabletId then` or `if not TabletId then return end`, narrows it like a
+local, as in lua-language-server, until the global is assigned again:
+
+```lua
+---@type string?
+TabletId = nil
+
+local function upload(method)
+    if TabletId then
+        method.player = { identifier = TabletId } -- TabletId is a string
+    end
+end
+```
+
+What the guards tell still holds after a call, after a call that yields, as `Wait(0)`, and in a
+function created after them, as lua-language-server reads it. With `strict`, it holds only through
+calls that do not yield, as TypeScript reads a variable that other code may assign: another thread
+may change the global while the code waits, and a function created inside the guard runs later,
+unless a runtime function runs it right away.
 
 ### Casts
 
@@ -496,6 +545,8 @@ function AwaitServerCallback(name, ...) end
 Calls to `AwaitServerCallback('name', ...)` then complete registered names and show
 the handler's payload parameters and return type, taken from the `---@param` and
 `---@return` lines above each `RegisterServerCallback('name', function(source, ...) end)`.
+The parameters the handler type names before its `...`, here `source`, are passed by
+the wrapper and left out of the payload.
 A `---@callback trigger` wrapper passes the response to a function argument instead,
 and an optional family name (`---@callback register shop`) keeps separate systems apart.
 
@@ -525,7 +576,7 @@ LSP over stdio; `--version` prints the version. It does not need a running FiveM
 
 `qbx-lua-ls --check [<dir>...]` checks folders from the command line, as in CI, with the rules
 that only the server runs, such as `param-type-mismatch` and `need-check-nil`. It reports what the
-editor reports for files that are not open, with the `qbxlint.toml` of the first folder, one
+editor reports for files that are not open, with the `qbxlint.toml` files that apply to each, one
 `path:line:column: level [code] message` line each, as `qbx-lint --format compact` writes them, and
 fails on an error or a warning. `--strict` turns on the `strict` setting, `--library <dir>` indexes
 a folder as `library` does, `--rule CODE=LEVEL` sets a rule's level where `qbxlint.toml` leaves it
@@ -570,7 +621,9 @@ and custom requests.
 - Types support completion, hover and navigation. The server does not check assignment types
   or provide full control-flow narrowing. Generic functions, classes and aliases take the types
   their arguments give them, but the constraints of their parameters, such as the `table` of
-  `---@generic T: table`, are not checked.
+  `---@generic T: table`, are not checked. A generic beside other types of a union takes what those
+  leave of the argument: `T` of `T|string` is the `number` of a `string|number`, and stays unknown
+  for a `string`.
 - Field references depend on the inferred owner type. Computed keys and fields reached through
   unknown types may not be found; known declarations that cannot be edited safely prevent rename.
 - Formatting applies to whole documents. Range formatting is not implemented.

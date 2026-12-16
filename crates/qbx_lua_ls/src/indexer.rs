@@ -269,6 +269,7 @@ impl<'a> Indexer<'a> {
                     literal: None,
                     range: self.range(group[field.line.min(group.len() - 1)].span),
                     name: field.name,
+                    typed: false,
                 })
                 .collect();
             self.out.classes.push(ClassDef {
@@ -345,11 +346,14 @@ impl<'a> Indexer<'a> {
     fn own_self_type(&self, expr: &Expr) -> Option<Type> {
         let ExprKind::Name(name) = &expr.kind else { return None };
         let Some(Resolved::Local(id)) = self.ctx.resolution.resolve_at(name.span.start) else { return None };
-        let Some(crate::infer::Decl::SelfParam { name: method }) =
+        let Some(crate::infer::Decl::SelfParam { name: method, doc_anchor }) =
             self.ctx.decl(self.ctx.resolution.local(id).decl.start)
         else {
             return None;
         };
+        if let Some(declared) = self.infer.declared_self(*doc_anchor) {
+            return Some(declared);
+        }
         if !self.is_global(&method.base) {
             return None;
         }
@@ -411,6 +415,7 @@ impl<'a> Indexer<'a> {
     ) -> Symbol {
         let doc = self.ctx.doc_at(doc_anchor);
         let mut kind = SymbolKind::Variable;
+        let typed = doc.declared_class().is_some() || doc.type_at(position).is_some();
         let ty = if let Some(class) = doc.declared_class() {
             if let Some(fields) = value.and_then(table_fields) {
                 self.table_members(class.name.clone(), fields, table_depth + 1);
@@ -462,6 +467,7 @@ impl<'a> Indexer<'a> {
             deprecated: doc.deprecated.is_some(),
             literal: value.and_then(|v| self.literal_text(v)),
             range: self.range(name.span),
+            typed,
         }
     }
 
@@ -705,6 +711,7 @@ impl<'a> Indexer<'a> {
             deprecated: doc.deprecated.is_some(),
             literal: None,
             range,
+            typed: false,
         };
         if name.path.is_empty() && name.method.is_none() {
             if self.is_global(&name.base) {
@@ -961,6 +968,7 @@ impl<'a> Indexer<'a> {
             deprecated: doc.deprecated.is_some(),
             literal: None,
             range: self.range(name_arg.span),
+            typed: false,
         });
     }
 
@@ -1002,6 +1010,7 @@ impl<'a> Indexer<'a> {
             deprecated: false,
             literal: None,
             range: self.range(key.span),
+            typed: false,
         };
         self.push_member(owner, symbol, false, None);
     }
@@ -1012,7 +1021,7 @@ impl<'a> Indexer<'a> {
     fn handler_type(&self, arg: &Expr, offset: u32) -> Option<Arc<FunType>> {
         match &arg.kind {
             ExprKind::Function(func) => {
-                let anchor = self.ctx.call_doc_anchor(offset);
+                let anchor = self.ctx.arg_doc_anchor(arg.span.start, offset);
                 Some(Arc::new(self.infer.fun_type(func, Some(anchor), false)))
             }
             ExprKind::Name(name) => {
@@ -1052,6 +1061,7 @@ impl<'a> Indexer<'a> {
             family: wrapper.family(),
             side: self.regions.effective(offset, self.side),
             handler,
+            supplied: wrapper.supplied,
             arity: None,
             range: self.range(name_arg.span),
         });
@@ -1087,13 +1097,13 @@ impl<'a> Indexer<'a> {
                 args.get(1).filter(|_| kind == EventKind::Callback).and_then(|arg| self.handler_type(arg, offset));
             (handler, None)
         } else {
-            let anchor = self.ctx.call_doc_anchor(offset);
             let found = args.iter().skip(1).find_map(|arg| match &arg.kind {
-                ExprKind::Function(func) => Some((func, Arc::new(self.infer.fun_type(func, None, false)))),
+                ExprKind::Function(func) => Some((arg, func, Arc::new(self.infer.fun_type(func, None, false)))),
                 _ => None,
             });
             match found {
-                Some((func, handler)) => {
+                Some((arg, func, handler)) => {
+                    let anchor = self.ctx.arg_doc_anchor(arg.span.start, offset);
                     let arity = Arity::documented(self.ctx.source, &self.ctx.chunk.comments, anchor, func);
                     (Some(handler), Some(arity))
                 }
@@ -1106,6 +1116,7 @@ impl<'a> Indexer<'a> {
             family,
             side,
             handler,
+            supplied: 0,
             arity,
             range: self.range(name_arg.span),
         });

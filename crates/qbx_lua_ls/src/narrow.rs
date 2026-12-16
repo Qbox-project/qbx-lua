@@ -50,6 +50,27 @@ pub enum Fact {
     SameAs { other: LocalId, at: u32 },
     /// It differs from the value of the local `other` where the comparison reads it, at `at`.
     NotSameAs { other: LocalId, at: u32 },
+    /// It holds a value when the expression at `other` never gives `nil` there, as `data` does after
+    /// `data?.job == job` for a `string` `job`: a read from it equals that value, and `?.` gives
+    /// `nil` for a `nil` one. `Infer::facts_left` reads it into `Truthy` from the type of that
+    /// expression; until then it rules out nothing.
+    ReadIfNeverNil { other: Span },
+    /// Its field `key` equals this `true`, `false`, string or integer, or differs from it without
+    /// `equal`, as `tab.type == "reports"` tells about `tab`. Which of its types that leaves depends
+    /// on the fields they declare, which `Infer::facts_left` reads into a `Without`; until then it
+    /// rules out nothing.
+    Field { key: SmolStr, value: Type, equal: bool },
+    /// Its field `key` is `nil` or `false`, as `data?.content` being false tells about `data`. Which
+    /// of its types that leaves depends on the fields they declare, which `Infer::facts_left` reads
+    /// into a `Without`; until then it rules out nothing.
+    FieldFalsy { key: SmolStr },
+    /// Its field `key` is not `nil`, as `data.content ~= nil` tells about `data`, and with `truthy`
+    /// not `false` either, as `data.content` being true does. Which of its types that leaves depends
+    /// on the fields they declare, which `Infer::facts_left` reads into a `Without`; until then it
+    /// rules out nothing.
+    FieldSet { key: SmolStr, truthy: bool },
+    /// It is none of these types, as a `Field` fact rules them out.
+    Without(Vec<Type>),
     /// The side of an `and` or `or` at `side` was true, or false without `truthy`, which tells
     /// nothing about the value itself. It stands for that side in an alternative of `AnyOf`, which
     /// `Infer::facts_left` drops when the type of the side there has no such value: after
@@ -86,12 +107,14 @@ impl Fact {
     /// them, as lua-language-server reads such code: `unknown` after `type(x) ~= 'table'` for a
     /// table, or after `if x` for a value that is always `nil`; `nil` after `not x` or `x == nil`
     /// for one that never is; and the kind of the literal after `x == 5` for a value that is never a
-    /// number. `None` keeps the type whole, as after `x ~= 'a'` for an `'a'`, or `x == 'c'` for an
-    /// `'a'|'b'`.
+    /// number. A guard on a field that no type of `ty` passes, as `not data.name` for a `name` that
+    /// is a `string`, leaves `ty` as the guards before it left it. `None` keeps the type whole, as
+    /// after `x ~= 'a'` for an `'a'`, or `x == 'c'` for an `'a'|'b'`.
     pub fn ruled_out(&self, ty: &Type) -> Option<Type> {
         match self {
             Fact::NotKind(_) | Fact::Truthy => Some(Type::Unknown),
             Fact::Falsy | Fact::Is(Type::Nil) => Some(Type::Nil),
+            Fact::Without(_) => Some(ty.clone()),
             Fact::Is(value) => {
                 let kind = type_name(value)?;
                 let parts = match ty {
@@ -122,7 +145,14 @@ impl Fact {
     fn apply_part(&self, ty: &Type) -> Option<Type> {
         let unknown = matches!(ty, Type::Unknown | Type::Any);
         match self {
-            Fact::SameAs { .. } | Fact::NotSameAs { .. } | Fact::Operand { .. } => Some(ty.clone()),
+            Fact::SameAs { .. }
+            | Fact::NotSameAs { .. }
+            | Fact::ReadIfNeverNil { .. }
+            | Fact::Field { .. }
+            | Fact::FieldFalsy { .. }
+            | Fact::FieldSet { .. }
+            | Fact::Operand { .. } => Some(ty.clone()),
+            Fact::Without(types) => (!types.contains(ty)).then(|| ty.clone()),
             Fact::AnyOf(alternatives) => {
                 let kept: Vec<Type> = alternatives
                     .iter()
@@ -378,7 +408,9 @@ fn name_root(resolution: &Resolution, name: &Name) -> Root {
 /// runs any time after it is created: inside it, a local may also hold what the code after its
 /// creation and the other functions assign, and once a function that assigns it is created, the
 /// code around may find what any function gives it, unless a runtime function that runs it later,
-/// as `SetTimeout` does, is given it. A call that yields, as `Wait(0)` does, lets that code run
+/// as `SetTimeout` does, is given it. One that a runtime function runs right away, as `pcall` and
+/// `Citizen.CreateThreadNow` do, starts with what the locals hold where it is given, and its fields
+/// too. A call that yields, as `Wait(0)` does, lets that code run
 /// too, so after one the locals it may assign hold any value it gives them again, and another call
 /// may run that code, so after one they may also hold what it gives them, which `Flow::counts`
 /// tells who reads it whether to take.
@@ -388,9 +420,12 @@ fn name_root(resolution: &Resolution, name: &Name) -> Root {
 /// value it stores, until something may change them: an assignment to the local or global or to a
 /// field of the same name of any table; a call that is given, or an assignment for a key that is not
 /// known to, the local or global, a table the field is read through, a local copied from one of them
-/// or a table built with them; a call that yields; or the start of a function, which runs later.
+/// or a table built with them; a call that yields; or the start of a function that runs later.
 /// Another call that may run code of a script changes the fields of any table as `Flow::counts`
-/// tells.
+/// tells. A global itself, as `TabletId`, is narrowed the same way, as a field read through no
+/// keys, except that what the guards told about it still holds after a call that yields and in a
+/// function created after them, as lua-language-server reads it, unless `strict` asks for what
+/// TypeScript reads there.
 #[derive(Debug)]
 pub struct Flow<'a> {
     origins: Vec<Origin<'a>>,
@@ -501,6 +536,14 @@ impl<'a> Flow<'a> {
         };
         keys.push(SmolStr::new(key));
         self.path_of(&root, &keys)
+    }
+
+    /// The number that the global `name` is tracked under, when guards test it.
+    pub fn global(&self, name: &str) -> Option<LocalId> {
+        if self.paths.is_empty() {
+            return None;
+        }
+        self.path_of(&Root::Global(SmolStr::new(name)), &[])
     }
 
     fn path_of(&self, root: &Root, keys: &[SmolStr]) -> Option<LocalId> {
@@ -737,6 +780,8 @@ struct Walker<'a, 'r> {
     ran: FxHashMap<(Option<u32>, Ran), u32>,
     /// The functions that runtime functions are given to run later, by where they start.
     deferred: FxHashSet<u32>,
+    /// The functions that runtime functions are given to run right away, by where they start.
+    immediate: FxHashSet<u32>,
     aliases: Aliases,
     /// What the locals hold at the `goto`s that jump ahead to a label, by where its statement starts,
     /// as what changed since the block of the label started.
@@ -819,8 +864,8 @@ impl<'a, 'r> Walker<'a, 'r> {
         let functions: FxHashMap<u32, FuncId> =
             resolution.functions.iter().enumerate().skip(1).map(|(id, func)| (func.span.start, id as FuncId)).collect();
         let (yields, runs) = Yields::of(chunk, resolution, &functions);
-        let mut deferred = Deferred { resolution, out: FxHashSet::default() };
-        deferred.visit_block(&chunk.block);
+        let mut callbacks = Callbacks { resolution, later: FxHashSet::default(), now: FxHashSet::default() };
+        callbacks.visit_block(&chunk.block);
         let mut flow = flow;
         let mut chains: FxHashMap<LocalId, Vec<(u32, u32)>> = FxHashMap::default();
         for (local, writes) in &writes {
@@ -866,7 +911,8 @@ impl<'a, 'r> Walker<'a, 'r> {
             yields,
             runs,
             ran: FxHashMap::default(),
-            deferred: deferred.out,
+            deferred: callbacks.later,
+            immediate: callbacks.now,
             aliases: Aliases::default(),
             gotos: FxHashMap::default(),
             kinds: FxHashMap::default(),
@@ -970,9 +1016,28 @@ impl<'a, 'r> Walker<'a, 'r> {
         let fields: Vec<LocalId> =
             self.fields.iter().copied().chain(delta.keys().copied().filter(|id| self.is_path(*id))).collect();
         for field in fields {
-            delta.insert(field, self.flow.declared.clone());
+            let values = self.released(field, &self.values_in(&delta, field));
+            delta.insert(field, values);
         }
         delta
+    }
+
+    /// What the field `field`, which holds `values`, may hold once other code may run before it is
+    /// read again, as while a call yields or before a function created here runs: anything for a
+    /// field of a table. A global keeps what the guards told about it, as lua-language-server reads
+    /// it, and with `strict` may also hold any value, as TypeScript reads a variable another function
+    /// may assign.
+    fn released(&mut self, field: LocalId, values: &Values) -> Values {
+        if !self.is_global_path(field) {
+            return self.flow.declared.clone();
+        }
+        let fresh = self.ran_origin(None, Ran::Yield);
+        with_value(values, fresh)
+    }
+
+    /// Whether `id` is the number of a global, which is tracked as a field read through no keys.
+    fn is_global_path(&self, id: LocalId) -> bool {
+        self.is_path(id) && self.paths.borrow()[(id - self.first_path) as usize].1.is_empty()
     }
 
     /// `delta`, once the function being walked makes a call that may run code of a script: the
@@ -1067,12 +1132,16 @@ impl<'a, 'r> Walker<'a, 'r> {
         }
     }
 
-    /// The local `expr` names, or the number of the field of a local it reads.
+    /// The local `expr` names, or the number of the global it names or of the field it reads.
     fn place(&self, expr: &Expr) -> Option<LocalId> {
         if let Some(local) = self.local(expr) {
             return Some(local);
         }
-        let (root, keys) = field_path(self.resolution, expr)?;
+        let (root, keys) = match &expr.unparen().kind {
+            // A global is tracked as a field read through no keys.
+            ExprKind::Name(name) => (Root::Global(name.text.clone()), Vec::new()),
+            _ => field_path(self.resolution, expr)?,
+        };
         let key = (root, keys.into_boxed_slice());
         if let Some(id) = self.path_ids.borrow().get(&key) {
             return Some(*id);
@@ -1840,8 +1909,9 @@ impl<'a, 'r> Walker<'a, 'r> {
 
     /// Walks a function from what the locals around it hold where it is created. A local declared
     /// outside it that is assigned again may also hold, as the function runs any time later, what
-    /// the code around it assigns from there on and what other functions assign. Back in the code
-    /// that creates it, the locals it assigns may hold what it gives them from then on.
+    /// the code around it assigns from there on and what other functions assign, unless a runtime
+    /// function runs it right away. Back in the code that creates it, the locals it assigns may hold
+    /// what it gives them from then on.
     fn function(&mut self, func: &'a FuncBody) {
         let Some(id) = self.functions.get(&func.span.start).copied() else {
             return self.block(&func.body);
@@ -1870,20 +1940,28 @@ impl<'a, 'r> Walker<'a, 'r> {
         let frame = self.frame();
         frame.created = frame.loops.first().map_or(func.span.start, |(start, _)| (*start).min(func.span.start));
         let at = func.params_span.end;
+        // A function that a runtime function runs right away, as `pcall` does, starts with what the
+        // locals and fields hold where it is given, as nothing else has run since. What the code
+        // around and other functions give the locals reaches it once it yields, as one that
+        // `Citizen.CreateThreadNow` runs may, or calls code that may.
+        let now = self.immediate.contains(&func.span.start);
         let mut others = self.others_of(id);
         for local in self.captured.get(&id).cloned().unwrap_or_default() {
             let decl = self.resolution.local(local).func;
             let created = self.frames.iter().rev().find(|frame| frame.func == decl).map_or(0, |frame| frame.created);
             if let Some(origin) = self.others(local, created) {
-                let values = self.with_others(&self.values(local), origin);
-                self.set(local, at, values);
+                if !now {
+                    let values = self.with_others(&self.values(local), origin);
+                    self.set(local, at, values);
+                }
                 others.push((local, origin));
             }
         }
-        // It runs later, when its fields may hold anything.
-        let fields: Vec<LocalId> = self.fields.iter().copied().collect();
+        // Another runs later, when its fields may hold anything.
+        let fields: Vec<LocalId> = if now { Vec::new() } else { self.fields.iter().copied().collect() };
         for field in fields {
-            self.set(field, at, self.flow.declared.clone());
+            let values = self.released(field, &self.values(field));
+            self.set(field, at, values);
         }
         self.frames.push(Frame { others, ..Frame::new(id) });
         self.live = true;
@@ -1997,16 +2075,23 @@ impl<'a, 'r> Walker<'a, 'r> {
     fn facts(&self, cond: &Expr, holds: bool, out: &mut Facts) {
         let cond = cond.unparen();
         match &cond.kind {
-            ExprKind::Name(_) => {
-                if let Some(local) = self.local(cond) {
+            ExprKind::Name(_) => match self.local(cond) {
+                Some(local) => {
                     out.push((local, if holds { Fact::Truthy } else { Fact::Falsy }));
                     self.aliased(local, holds, out);
                 }
-            }
+                None => {
+                    out.extend(self.place(cond).map(|global| (global, if holds { Fact::Truthy } else { Fact::Falsy })))
+                }
+            },
             ExprKind::Field { .. } | ExprKind::Index { .. } if field_path(self.resolution, cond).is_some() => {
                 out.extend(self.place(cond).map(|field| (field, if holds { Fact::Truthy } else { Fact::Falsy })));
                 if holds {
                     self.reads(cond, out);
+                    self.field_set(cond, true, out);
+                } else if let Some((base, key)) = read_field(cond) {
+                    // `data?.content` is false when `data` is `nil` or its `content` is.
+                    out.extend(self.place(base).map(|place| (place, Fact::FieldFalsy { key })));
                 }
             }
             ExprKind::Unary { op: UnOp::Not, expr } => self.facts(expr, !holds, out),
@@ -2032,12 +2117,15 @@ impl<'a, 'r> Walker<'a, 'r> {
             ExprKind::Binary { op: op @ (BinOp::Eq | BinOp::Ne), lhs, rhs, .. } => {
                 let equal = (*op == BinOp::Eq) == holds;
                 let compared = match (literal(rhs), literal(lhs)) {
-                    (Some(value), _) => self.place(lhs).zip(Some(value)),
-                    (None, Some(value)) => self.place(rhs).zip(Some(value)),
+                    (Some(value), _) => Some((lhs, value)),
+                    (None, Some(value)) => Some((rhs, value)),
                     (None, None) => None,
                 };
-                if let Some((local, value)) = compared {
-                    out.push((local, if equal { Fact::Is(value) } else { Fact::IsNot(value) }));
+                if let Some((side, value)) = compared {
+                    self.field_compared(side, &value, equal, out);
+                    if let Some(local) = self.place(side) {
+                        out.push((local, if equal { Fact::Is(value) } else { Fact::IsNot(value) }));
+                    }
                 } else {
                     // `cam == activeCam` tells about `cam` what the type of `activeCam` there rules
                     // out, and the other way around.
@@ -2057,10 +2145,19 @@ impl<'a, 'r> Walker<'a, 'r> {
                 if let Some((local, kind)) = self.kind_check(lhs, rhs).or_else(|| self.kind_check(rhs, lhs)) {
                     out.push((local, if equal { Fact::Kind(kind) } else { Fact::NotKind(kind) }));
                 }
-                // `data?.job == 'police'` and `data?.job ~= nil` read a value from `data`.
+                // `data?.job == 'police'` and `data?.job ~= nil` read a value from `data`, and so does
+                // `data?.job == job` for a `job` that is never `nil` there.
                 for (side, other) in [(lhs, rhs), (rhs, lhs)] {
-                    if literal(other).is_some_and(|value| equal != (value == Type::Nil)) {
-                        self.reads(side, out);
+                    match literal(other) {
+                        Some(value) if equal != (value == Type::Nil) => self.reads(side, out),
+                        Some(_) => {}
+                        None if equal => {
+                            let mut read = Facts::new();
+                            self.reads(side, &mut read);
+                            let fact = Fact::ReadIfNeverNil { other: other.span };
+                            out.extend(read.into_iter().map(|(local, _)| (local, fact.clone())));
+                        }
+                        None => {}
                     }
                 }
             }
@@ -2069,6 +2166,28 @@ impl<'a, 'r> Walker<'a, 'r> {
             _ if holds => self.reads(cond, out),
             _ => {}
         }
+    }
+
+    /// Adds what comparing the field `side` with the literal `value` tells about the value it is
+    /// read from, as `tab.type == "reports"` does about `tab`, or with `equal` false `~=`.
+    fn field_compared(&self, side: &Expr, value: &Type, equal: bool, out: &mut Facts) {
+        if *value == Type::Nil {
+            if !equal {
+                self.field_set(side, false, out);
+            }
+            return;
+        }
+        let Some((base, key)) = read_field(side) else { return };
+        if let Some(place) = self.place(base) {
+            out.push((place, Fact::Field { key, value: value.clone(), equal }));
+        }
+    }
+
+    /// Adds that the field `side` reads is not `nil`, and with `truthy` not `false` either, to what
+    /// is known about the value it is read from.
+    fn field_set(&self, side: &Expr, truthy: bool, out: &mut Facts) {
+        let Some((base, key)) = read_field(side) else { return };
+        out.extend(self.place(base).map(|place| (place, Fact::FieldSet { key, truthy })));
     }
 
     /// Adds what `local` being true, or false without `holds`, tells about the locals of the value it
@@ -2129,9 +2248,13 @@ impl<'a, 'r> Walker<'a, 'r> {
             if sides.iter().any(|(side, facts)| facts.is_empty() && either_boolean(side)) {
                 continue;
             }
-            let alternatives = sides.into_iter().map(|(side, facts)| match facts.is_empty() {
-                true => vec![Fact::Operand { side: side.span, truthy: holds }],
-                false => facts,
+            // A side whose facts are one `AnyOf`, as those of `a and b` in `a and b and c`, adds its
+            // alternatives to those of the whole, which is then read as the `AnyOf` of one `and` is.
+            let alternatives = sides.into_iter().flat_map(|(side, facts)| match <[Fact; 1]>::try_from(facts) {
+                Ok([Fact::AnyOf(alternatives)]) => alternatives,
+                Ok([fact]) => vec![vec![fact]],
+                Err(facts) if facts.is_empty() => vec![vec![Fact::Operand { side: side.span, truthy: holds }]],
+                Err(facts) => vec![facts],
             });
             out.push((local, Fact::AnyOf(alternatives.collect())));
         }
@@ -2225,29 +2348,56 @@ fn defers_path(path: &str) -> bool {
     )
 }
 
-/// Finds the functions written as arguments of the calls of runtime functions that run them later,
-/// as `defers_path` picks them.
-struct Deferred<'r> {
-    resolution: &'r Resolution,
-    out: FxHashSet<u32>,
+/// Whether the runtime function at `path` runs the function it is given as the argument at `index`
+/// right away, before the call returns: the one given to `pcall`, and to `xpcall` with its handler,
+/// the one `Citizen.CreateThreadNow` runs until it yields, the comparison of `table.sort` and the
+/// replacement of `string.gsub`.
+fn runs_now(path: &str, index: usize) -> bool {
+    matches!(
+        (path, index),
+        ("pcall" | "xpcall" | "Citizen.CreateThreadNow", 0) | ("xpcall" | "table.sort", 1) | ("string.gsub", 2)
+    )
 }
 
-impl<'ast> Visitor<'ast> for Deferred<'_> {
+/// Finds the functions written as arguments of the calls of runtime functions that run them later,
+/// as `defers_path` picks them, and of those that run them right away, as `runs_now` picks them,
+/// also the replacement of `text:gsub(pattern, function(found) ... end)`.
+struct Callbacks<'r> {
+    resolution: &'r Resolution,
+    later: FxHashSet<u32>,
+    now: FxHashSet<u32>,
+}
+
+impl<'ast> Visitor<'ast> for Callbacks<'_> {
     fn visit_expr(&mut self, expr: &'ast Expr) {
-        if let ExprKind::Call { callee, args, .. } = &expr.kind {
-            let mut root = callee.unparen();
-            while let ExprKind::Field { base, .. } = &root.kind {
-                root = base.unparen();
-            }
-            let global = matches!(&root.kind, ExprKind::Name(name)
-                if matches!(self.resolution.resolve_at(name.span.start), Some(Resolved::Global(_))));
-            if global && callee.dotted_path().as_deref().is_some_and(defers_path) {
-                for arg in args {
-                    if let ExprKind::Function(func) = &arg.unparen().kind {
-                        self.out.insert(func.span.start);
+        let functions = |args: &'ast [Expr]| {
+            args.iter().enumerate().filter_map(|(index, arg)| match &arg.unparen().kind {
+                ExprKind::Function(func) => Some((index, func.span.start)),
+                _ => None,
+            })
+        };
+        match &expr.kind {
+            ExprKind::Call { callee, args, .. } => {
+                let mut root = callee.unparen();
+                while let ExprKind::Field { base, .. } = &root.kind {
+                    root = base.unparen();
+                }
+                let global = matches!(&root.kind, ExprKind::Name(name)
+                    if matches!(self.resolution.resolve_at(name.span.start), Some(Resolved::Global(_))));
+                if let Some(path) = callee.dotted_path().filter(|_| global) {
+                    for (index, start) in functions(args) {
+                        if defers_path(&path) {
+                            self.later.insert(start);
+                        } else if runs_now(&path, index) {
+                            self.now.insert(start);
+                        }
                     }
                 }
             }
+            ExprKind::MethodCall { method, args, .. } if method.text == "gsub" => {
+                self.now.extend(functions(args).filter(|(index, _)| *index == 1).map(|(_, start)| start));
+            }
+            _ => {}
         }
         visit::walk_expr(self, expr);
     }
@@ -2349,8 +2499,7 @@ impl<'r> Yields<'r> {
         if self.local(name).is_some() || RUNS_GIVEN.contains(&path.as_str()) {
             return false;
         }
-        let builtin =
-            builtins().get(root).is_some_and(|global| field.is_none_or(|field| global.fields.contains(field)));
+        let builtin = builtins().get(root).is_some_and(|global| field.is_none_or(|field| global.has_field(field)));
         builtin || (field.is_none() && native(root).is_some())
     }
 
@@ -2591,6 +2740,16 @@ pub fn field_path(resolution: &Resolution, expr: &Expr) -> Option<(Root, Vec<Smo
             }
             _ => return None,
         }
+    }
+}
+
+/// The value that `expr` reads a field from and the key it reads, as `tab` and `type` of `tab.type`,
+/// `tab?.type` and `tab["type"]`.
+fn read_field(expr: &Expr) -> Option<(&Expr, SmolStr)> {
+    match &expr.unparen().kind {
+        ExprKind::Field { base, name, .. } => Some((base, name.text.clone())),
+        ExprKind::Index { base, index, .. } => Some((base, index.as_string()?.clone())),
+        _ => None,
     }
 }
 

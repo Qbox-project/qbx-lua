@@ -1,5 +1,9 @@
 # Every key is optional. Place this file at the repository root.
 
+# Files in the folders below combine with this one, theirs taking precedence. Set this to stop the
+# qbxlint.toml files in the folders above this one from applying.
+root = false
+
 # Extra glob patterns to skip, relative to this file.
 exclude = ["web/**", "**/vendor/**"]
 
@@ -19,6 +23,9 @@ strict_classes = false
 # Report what TypeScript's strict mode does beyond lua-language-server, such as `n + 1` for a
 # `number?`. Overrides can set it per folder. Without it, the editor's setting decides.
 strict = false
+
+# The database server whose reserved words the sql/ rules check queries for: "mariadb" or "mysql".
+database = "mariadb"
 
 # Files resources run without an fxmanifest.lua entry, for example through load(LoadResourceFile(...)).
 # Put them in an [[overrides]] entry instead to limit them to some resources.

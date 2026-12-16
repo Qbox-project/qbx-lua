@@ -1,8 +1,9 @@
+use qbx_lua_analysis::config::Database;
 use qbx_lua_analysis::crossref::CrossRefs;
 use qbx_lua_analysis::locale::LocaleFile;
 use qbx_lua_analysis::scope::resolve;
 use qbx_lua_analysis::summary::summarize;
-use qbx_lua_analysis::{check_file, FileConfig, FileInput, Level, Side};
+use qbx_lua_analysis::{apply_fixes, check_file, Diagnostic, FileConfig, FileInput, Level, Side};
 use qbx_lua_syntax::parse;
 
 fn codes_with(source: &str, config: &FileConfig) -> Vec<&'static str> {
@@ -18,6 +19,16 @@ fn codes_in_project(
     others: &[(Option<Side>, &str)],
     locale: Option<&str>,
 ) -> Vec<&'static str> {
+    diagnostics_in_project(source, config, side, others, locale).into_iter().map(|d| d.code).collect()
+}
+
+fn diagnostics_in_project(
+    source: &str,
+    config: &FileConfig,
+    side: Option<Side>,
+    others: &[(Option<Side>, &str)],
+    locale: Option<&str>,
+) -> Vec<Diagnostic> {
     let chunk = parse(source);
     let resolution = resolve(&chunk);
     let summary = summarize(source, &chunk, &resolution);
@@ -39,8 +50,10 @@ fn codes_in_project(
         locale: locale.as_ref(),
         relative_path: "",
         value_count: None,
+        native_arg: None,
+        takes_query: None,
     };
-    check_file(&input).into_iter().map(|d| d.code).collect()
+    check_file(&input)
 }
 
 fn project(source: &str, side: Side, others: &[(Option<Side>, &str)]) -> Vec<&'static str> {
@@ -66,6 +79,7 @@ fn resource_project(source: &str, side: Side, own: &str, others: &[(&str, Option
         manifest: &manifest,
         started_before: None,
         installed: None,
+        fxv2_natives: false,
     };
     let config = FileConfig::default();
     let input = FileInput {
@@ -80,6 +94,8 @@ fn resource_project(source: &str, side: Side, own: &str, others: &[(&str, Option
         locale: None,
         relative_path: "",
         value_count: None,
+        native_arg: None,
+        takes_query: None,
     };
     check_file(&input).into_iter().map(|d| d.code).collect()
 }
@@ -134,6 +150,67 @@ fn events_are_checked_against_their_handlers() {
          RegisterNetEvent('clothes:named', load)",
     );
     assert_eq!(project("TriggerClientEvent('clothes:named', -1, true)", Side::Server, &[named]), Vec::<&str>::new());
+    // The doc comment right above a handler that starts its own line is the handler's.
+    let inline = (
+        Some(Side::Client),
+        "RegisterNetEvent('clothes:inline',\n    ---@param reset boolean\n    ---@param model? string\n    \
+         function(reset, model) print(reset, model) end)",
+    );
+    assert_eq!(project("TriggerClientEvent('clothes:inline', -1, true)", Side::Server, &[inline]), Vec::<&str>::new());
+}
+
+#[test]
+fn legacy_core_object_only_on_qbox() {
+    /// Lints `source` as the client script `client.lua` of the resource `shop`, whose manifest is
+    /// `manifest`, in a workspace that also holds `others` (resource, source).
+    fn lint(source: &str, manifest: &str, others: &[(&str, &str)]) -> Vec<&'static str> {
+        let chunk = parse(source);
+        let resolution = resolve(&chunk);
+        let summary = summarize(source, &chunk, &resolution);
+        let mut crossrefs = CrossRefs::default();
+        crossrefs.collect(source, &chunk, Some(Side::Client), Some("shop"));
+        for (resource, other) in others {
+            crossrefs.collect(other, &parse(other), Some(Side::Server), Some(resource));
+        }
+        let env = qbx_lua_analysis::project::ResourceEnv::default();
+        let manifest = qbx_lua_analysis::manifest::Manifest::from_chunk(&parse(manifest));
+        let resource = qbx_lua_analysis::ResourceInput {
+            name: "shop",
+            env: &env,
+            manifest: &manifest,
+            started_before: None,
+            installed: None,
+            fxv2_natives: false,
+        };
+        let config = FileConfig::default();
+        let input = FileInput {
+            source,
+            chunk: &chunk,
+            resolution: &resolution,
+            summary: &summary,
+            config: &config,
+            side: Some(Side::Client),
+            resource: Some(resource),
+            crossrefs: Some(&crossrefs),
+            locale: None,
+            relative_path: "client.lua",
+            value_count: None,
+            native_arg: None,
+            takes_query: None,
+        };
+        check_file(&input).into_iter().map(|d| d.code).filter(|code| *code == "qbox/legacy-core-object").collect()
+    }
+    let none = Vec::<&str>::new();
+    let manifest = "client_script 'client.lua'";
+    let source = "local QBCore = exports['qb-core']:GetCoreObject()\nprint(QBCore)";
+    let qbox = [("qbx_core", "print('core')")];
+    assert_eq!(lint(source, manifest, &qbox), ["qbox/legacy-core-object"]);
+    assert_eq!(lint(source, manifest, &[]), none, "on plain qb-core the object is no bridge");
+    assert_eq!(lint(source, "client_script 'client.lua'\ndependency 'qbx_core'", &[]), ["qbox/legacy-core-object"]);
+    let bridge = format!("if Config.Framework ~= 'qb' then\n    return\nend\n\n{source}");
+    assert_eq!(lint(&bridge, manifest, &qbox), none, "the qb-core part of a bridge");
+    let branch = "if Config.Framework == 'qb' then\n    QB = exports['qb-core']:GetCoreObject()\nend";
+    assert_eq!(lint(branch, manifest, &qbox), none);
 }
 
 #[test]
@@ -217,6 +294,17 @@ fn event_checks_distinguish_own_handlers_from_other_resources() {
         none,
         "chat is a system resource"
     );
+    let own_local = ("hud", Some(Side::Client), "AddEventHandler('hud:keyReleased', function(key) end)");
+    assert_eq!(
+        resource_project("TriggerEvent('hud:keyReleased', 'Open', 250)", Side::Client, "hud", &[own_local]),
+        none,
+        "other resources that listen to a local event may take what the own handler leaves out"
+    );
+    let own_needs_two = ("hud", Some(Side::Client), "AddEventHandler('hud:keyReleased', function(key, time) end)");
+    assert_eq!(
+        resource_project("TriggerEvent('hud:keyReleased')", Side::Client, "hud", &[own_needs_two]),
+        ["fivem/event-missing-arguments"]
+    );
 }
 
 #[test]
@@ -262,6 +350,7 @@ fn modules_loaded_at_runtime_provide_their_globals() {
             manifest: &manifest,
             started_before: None,
             installed: None,
+            fxv2_natives: false,
         };
         let mut config = FileConfig::default();
         config.globals.push("lib".into());
@@ -277,10 +366,17 @@ fn modules_loaded_at_runtime_provide_their_globals() {
             locale: None,
             relative_path: "client.lua",
             value_count: None,
+            native_arg: None,
+            takes_query: None,
         };
         check_file(&input).into_iter().map(|d| d.code).collect()
     }
     assert_eq!(codes("qbx.playAudio({ audioName = 'cell_door' })"), ["fivem/import-not-declared"]);
+    // lua-language-server reports these as undefined globals, so comments written for it cover them.
+    assert_eq!(
+        codes("---@diagnostic disable-next-line: undefined-global\nqbx.playAudio({ audioName = 'cell_door' })"),
+        Vec::<&str>::new()
+    );
     assert_eq!(
         codes("lib.load('@qbx_core.modules.lib')\nqbx.playAudio({ audioName = 'cell_door' })"),
         Vec::<&str>::new()
@@ -417,6 +513,41 @@ fn server_libraries_are_missing_on_the_client() {
 }
 
 #[test]
+fn fields_of_the_runtime_that_one_side_has_are_missing_on_the_other() {
+    let wrong_side = |source: &str, side: Option<Side>| call_messages("fivem/native-wrong-side", source, side, &[]);
+    let (client, server, shared) = (Some(Side::Client), Some(Side::Server), Some(Side::Shared));
+    let none = Vec::<String>::new();
+
+    let source = "local wait = Citizen.GetNative(0x4EDE34FBADD967A6)\nCitizen.InvokeNative2(0x4EDE34FBADD967A6, 0)";
+    assert_eq!(wrong_side(source, client), none);
+    assert_eq!(
+        wrong_side(source, server),
+        [
+            "'Citizen.GetNative' only exists on the client, but this is a server script",
+            "'Citizen.InvokeNative2' only exists on the client, but this is a server script"
+        ]
+    );
+    assert_eq!(wrong_side("Citizen.Wait(0)\nlocal f = Citizen.GetNative", server).len(), 1);
+    assert_eq!(wrong_side("Citizen.Wait(0)", server), none, "a field both sides have");
+    assert_eq!(
+        wrong_side("local f = Citizen.GetNative(0)", shared),
+        ["'Citizen.GetNative' only exists on the client, but this shared script also runs on the server"]
+    );
+    assert_eq!(wrong_side("if not IsDuplicityVersion() then\n    Citizen.GetNative(0)\nend", shared), none);
+    assert_eq!(
+        wrong_side("if IsDuplicityVersion() then\n    Citizen.GetNative(0)\nend", shared),
+        ["'Citizen.GetNative' only exists on the client, but this is code that only runs on the server"]
+    );
+    assert_eq!(
+        wrong_side("local function native() return Citizen.GetNative(0) end\nreturn native", shared),
+        none,
+        "a function follows the side that calls it"
+    );
+    let undefined = call_messages("undefined-field", "Citizen.GetNative(0)", server, &[]);
+    assert_eq!(undefined, none, "it exists, on the other side");
+}
+
+#[test]
 fn shared_scripts_use_names_of_one_side_only_where_that_side_runs() {
     let others = [
         (Some(Side::Client), "function GetEmptyBlipCategory() return 12 end"),
@@ -453,6 +584,14 @@ fn shared_scripts_use_names_of_one_side_only_where_that_side_runs() {
         [client_native],
         "a thread that a thread started at load starts"
     );
+    for source in [
+        "Citizen.CreateThreadNow(function() AddTextEntry('a', 'b') end)",
+        "pcall(function() AddTextEntry('a', 'b') end)",
+        "table.sort({ 2, 1 }, function(a, b) AddTextEntry('a', 'b') return a < b end)",
+        "local text = ('a'):gsub('a', function() AddTextEntry('a', 'b') end)",
+    ] {
+        assert_eq!(wrong_side(source), [client_native], "a function run right away at load: {source}");
+    }
     assert_eq!(wrong_side("print(Translate('a'), GetGameTimer())"), none, "both sides have them");
 
     // A function is left to the side that calls it, except with `strict`.
@@ -579,6 +718,205 @@ fn sql_must_use_placeholders() {
         lint("local name = 'players'\nMySQL.query(('SHOW COLUMNS FROM `%s`'):format(name))"),
         Vec::<&str>::new()
     );
+    // Statements that change the schema take no placeholders.
+    assert_eq!(
+        lint("local clauses = { 'ADD INDEX `a` (`a`)' }\nMySQL.query.await(('ALTER TABLE `%s` %s'):format('users', table.concat(clauses, ', ')))"),
+        Vec::<&str>::new()
+    );
+    assert_eq!(lint("local name = 'x'\nMySQL.query(' create table ' .. name .. ' (id INT)')"), Vec::<&str>::new());
+    assert_eq!(
+        lint("local name = 'x'\nMySQL.query(('SELECT * FROM %s WHERE altered = 1'):format(name))"),
+        ["security/sql-concatenation"]
+    );
+    let holes = "local ids, other, name = { 1 }, { 2 }, 'x'\nlocal function holes(n) return ('?,'):rep(n) end\nprint(other, name, holes)\n";
+    let fills = |fill: &str| format!("{holes}MySQL.query(('SELECT * FROM a WHERE id IN (%s)'):format({fill}), ids)");
+    // A `%s` that only inserts placeholders for what the query binds, or fixed text, holds no value.
+    for fill in ["holes(#ids)", "('?,'):rep(#ids):sub(1, -2)", "string.rep('?', #ids, ', ')", "'?, ?'", "'?' .. ', ?'"]
+    {
+        assert_eq!(lint(&fills(fill)), Vec::<&str>::new(), "{fill}");
+    }
+    for fill in ["holes(#other)", "string.rep(name, #ids)", "name", "('?,'):rep(#ids) .. name", "holes(#ids + name)"] {
+        assert_eq!(lint(&fills(fill)), ["security/sql-concatenation"], "{fill}");
+    }
+    assert_eq!(
+        lint("local name = 'x'\nMySQL.query(('SELECT %d FROM `%s` WHERE `a` = %s'):format(1, name, 'b'))"),
+        Vec::<&str>::new(),
+        "each `%s` goes by the value it takes"
+    );
+    assert_eq!(
+        lint("local name = 'x'\nMySQL.query(('SELECT %d FROM `%s` WHERE `a` = %s'):format(1, 'b', name))"),
+        ["security/sql-concatenation"]
+    );
+    assert_eq!(lint("MySQL.query(('SELECT %d%%s'):format(1))"), Vec::<&str>::new(), "`%%` inserts nothing");
+    assert_eq!(lint("MySQL.query(('SELECT %s, %s'):format('a'))"), ["security/sql-concatenation"]);
+    let joined = |setup: &str, separator: &str| {
+        format!(
+            "local name = 'x'\n{setup}\nMySQL.update.await(('UPDATE a SET %s'):format(table.concat(fields{separator})), {{ name }})"
+        )
+    };
+    // A list of fixed text joined into a query holds no value either.
+    for setup in [
+        "local fields = {}\nif name then fields[#fields + 1] = 'a = ?' else fields[#fields + 1] = 'a = NULL' end",
+        "local fields = {}\ntable.insert(fields, 'a = ?')\nif #fields > 0 then print(1) end",
+        "local fields = { 'a = ?', 'b = ?' }",
+    ] {
+        assert_eq!(lint(&joined(setup, ", ', '")), Vec::<&str>::new(), "{setup}");
+    }
+    for setup in [
+        "local fields\nfields = {}",
+        "local fields = {}\nfields[#fields + 1] = 'a = ' .. name",
+        "local fields = {}\ntable.insert(fields, name)",
+        "local fields = { name }",
+        "local fields = { a = 'b' }",
+        "local fields = {}\nprint(fields)",
+        "local function make() return {} end\nlocal fields = make()",
+    ] {
+        assert_eq!(lint(&joined(setup, ", ', '")), ["security/sql-concatenation"], "{setup}");
+    }
+    assert_eq!(
+        lint(&joined("local fields = { 'a = ?' }", ", name")),
+        ["security/sql-concatenation"],
+        "a separator is text in the query too"
+    );
+    assert_eq!(
+        lint("local function build(fields)\n    MySQL.query(('SELECT %s'):format(table.concat(fields, ', ')))\nend\nbuild({})"),
+        ["security/sql-concatenation"],
+        "a parameter holds what its callers give it"
+    );
+}
+
+/// Lints `source` as server code for `database`, with `sql/reserved-in-other-database` at `other`,
+/// and gives what the `sql/` rules find as each code and the text it covers.
+fn sql_findings(source: &str, database: Database, other: Level) -> Vec<(&'static str, String)> {
+    sql_diagnostics(source, database, other)
+        .into_iter()
+        .map(|d| (d.code, source[d.span.start as usize..d.span.end as usize].to_string()))
+        .collect()
+}
+
+fn sql_diagnostics(source: &str, database: Database, other: Level) -> Vec<Diagnostic> {
+    let mut config = FileConfig::default();
+    config.globals.push("MySQL".into());
+    config.database = database;
+    config.set("sql/reserved-in-other-database", other);
+    let found = diagnostics_in_project(source, &config, Some(Side::Server), &[], None);
+    found.into_iter().filter(|d| d.code.starts_with("sql/")).collect()
+}
+
+#[test]
+fn reserved_words_in_queries_need_backticks() {
+    let reserved = |source: &str| sql_findings(source, Database::MariaDb, Level::Off);
+    let word = |text: &str| ("sql/unquoted-reserved-word", text.to_string());
+    assert_eq!(
+        reserved("local id = 1\nMySQL.query.await('SELECT key, name FROM users WHERE id = ?', { id })"),
+        [word("key")]
+    );
+    assert_eq!(reserved("MySQL.query.await('SELECT `key`, `name` FROM users')"), []);
+    assert_eq!(reserved("MySQL.update('UPDATE users SET `group` = ? WHERE identifier = ?', { 'a', 'b' })"), []);
+    assert_eq!(
+        reserved("MySQL.update('UPDATE users SET group = ? WHERE identifier = ?', { 'a', 'b' })"),
+        [word("group")]
+    );
+    assert_eq!(reserved("exports.oxmysql:execute('SELECT * FROM `keys` WHERE key = ?', { 1 })"), [word("key")]);
+    assert_eq!(reserved("exports['oxmysql']:scalar('SELECT `desc` AS desc FROM items')"), [word("desc")]);
+
+    // Functions, table options and values the parser reads as names are no names of the query.
+    assert_eq!(
+        reserved("MySQL.query('SELECT LEFT(label, 2), REPLACE(label, \"a\", \"b\"), COUNT(*), key FROM items')"),
+        [word("key")]
+    );
+    assert_eq!(
+        reserved("MySQL.query('CREATE TABLE IF NOT EXISTS items (id INT NOT NULL AUTO_INCREMENT, desc TEXT, PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4')"),
+        [word("desc")]
+    );
+    assert_eq!(
+        reserved("MySQL.insert('INSERT INTO items (id, created, key) VALUES (DEFAULT, CURRENT_TIMESTAMP, ?)', { 1 })"),
+        [word("key")]
+    );
+    assert_eq!(reserved("MySQL.query('SET @key = 1')"), []);
+    assert_eq!(
+        reserved("MySQL.query('SELECT n.from, t.*, key FROM db.key n JOIN items t ON t.desc = n.from')"),
+        [word("key")],
+        "a word after a `.` is a name to the databases"
+    );
+
+    // Queries built at runtime, and those the parser does not understand, are not read.
+    assert_eq!(reserved("local x = 'a'\nMySQL.query(('SELECT key FROM %s'):format(x))"), []);
+    assert_eq!(reserved("local x = 'a'\nMySQL.query('SELECT key FROM ' .. x)"), []);
+    assert_eq!(reserved("MySQL.query('ALTER TABLE items ADD COLUMN IF NOT EXISTS key INT')"), []);
+    assert_eq!(reserved("print('SELECT key FROM items')"), []);
+}
+
+#[test]
+fn queries_are_found_in_transactions_and_below_language_markers() {
+    let reserved = |source: &str| sql_findings(source, Database::MariaDb, Level::Off);
+    let word = |text: &str| ("sql/unquoted-reserved-word", text.to_string());
+    let transaction = "MySQL.transaction.await({\n    'UPDATE items SET key = 1',\n    { query = 'DELETE FROM items WHERE desc = ?', values = { 1 } },\n    { 'INSERT INTO items (`key`, order) VALUES (?, ?)', { 1, 2 } },\n})";
+    assert_eq!(reserved(transaction), [word("key"), word("desc"), word("order")]);
+
+    let marked = "---@language sql\nlocal query = 'SELECT key FROM items'\nlocal other = 'SELECT key FROM items'";
+    assert_eq!(reserved(marked), [word("key")]);
+    let indented = "do\n    ---@language   sql   the inventory\n    local query = [[SELECT key FROM items]]\n    print(query)\nend";
+    assert_eq!(reserved(indented), [word("key")]);
+    assert_eq!(reserved("---@language sqlite\nlocal query = 'SELECT key FROM items'"), []);
+    assert_eq!(reserved("local a = 1 ---@language sql\nlocal query = 'SELECT key FROM items'"), []);
+}
+
+#[test]
+fn reserved_words_follow_the_configured_database() {
+    let rank = "MySQL.query('SELECT rank, offset, name, option FROM jobs')";
+    let reserved = |text: &str| ("sql/unquoted-reserved-word", text.to_string());
+    let other = |text: &str| ("sql/reserved-in-other-database", text.to_string());
+    assert_eq!(sql_findings(rank, Database::MariaDb, Level::Off), [reserved("offset")]);
+    assert_eq!(
+        sql_findings(rank, Database::MariaDb, Level::Info),
+        [other("rank"), reserved("offset"), other("option")],
+        "a keyword neither database reserves, as `name`, needs no backticks"
+    );
+    assert_eq!(sql_findings(rank, Database::MySql, Level::Off), [reserved("rank"), reserved("option")]);
+    assert_eq!(
+        sql_findings(rank, Database::MySql, Level::Info),
+        [reserved("rank"), other("offset"), reserved("option")]
+    );
+
+    let messages = |database: Database| -> Vec<String> {
+        sql_diagnostics(rank, database, Level::Info).into_iter().map(|d| d.message).collect()
+    };
+    assert_eq!(
+        messages(Database::MariaDb),
+        [
+            "'rank' is a reserved word in MySQL; quote it as `rank` for the query to run there too",
+            "'offset' is a reserved word in MariaDB 10.6+, so the query fails; quote it as `offset`",
+            "'option' is a reserved word in MySQL; quote it as `option` for the query to run there too",
+        ]
+    );
+    assert_eq!(
+        messages(Database::MySql)[1],
+        "'offset' is a reserved word in MariaDB 10.6+; quote it as `offset` for the query to run there too"
+    );
+}
+
+#[test]
+fn quoting_fix_finds_the_name_in_the_source() {
+    let fixed = |source: &str| apply_fixes(source, &sql_diagnostics(source, Database::MariaDb, Level::Off)).0;
+    assert_eq!(fixed("MySQL.query('SELECT key FROM items')"), "MySQL.query('SELECT `key` FROM items')");
+    assert_eq!(
+        fixed("MySQL.query(\"SELECT \\\"ö\\\" AS label,\\n\\tkey FROM items\")"),
+        "MySQL.query(\"SELECT \\\"ö\\\" AS label,\\n\\t`key` FROM items\")"
+    );
+    assert_eq!(
+        fixed("MySQL.query('SELECT label, \\z\n      key FROM items')"),
+        "MySQL.query('SELECT label, \\z\n      `key` FROM items')"
+    );
+    assert_eq!(
+        fixed("MySQL.query([==[\n    SELECT label,\n        key\n    FROM items]==])"),
+        "MySQL.query([==[\n    SELECT label,\n        `key`\n    FROM items]==])"
+    );
+    assert_eq!(
+        fixed("MySQL.query('SELECT label FROM items WHERE key')"),
+        "MySQL.query('SELECT label FROM items WHERE `key`')"
+    );
+    assert_eq!(fixed("MySQL.query('SELECT \\65 FROM key')"), "MySQL.query('SELECT \\65 FROM key')");
 }
 
 #[test]
@@ -847,6 +1185,8 @@ fn hash_fixes(source: &str) -> (String, usize) {
         locale: None,
         relative_path: "",
         value_count: None,
+        native_arg: None,
+        takes_query: None,
     });
     let hashes: Vec<_> = diagnostics.into_iter().filter(|d| d.code == "fivem/hash-literal").collect();
     qbx_lua_analysis::apply_fixes(source, &hashes)
@@ -897,6 +1237,14 @@ fn source_tracking_respects_handlers_and_locals() {
     assert_eq!(codes(nested_handler), Vec::<&str>::new());
     let shadowed = "AddEventHandler('x', function(source)\n    Wait(0)\n    print(source)\nend)";
     assert_eq!(codes(shadowed), Vec::<&str>::new());
+    let now = "AddEventHandler('x', function()\n    Citizen.CreateThreadNow(function() print(source) end)\nend)";
+    assert_eq!(codes(now), Vec::<&str>::new(), "`Citizen.CreateThreadNow` runs its function right away");
+    let waited = "AddEventHandler('x', function()\n    Citizen.CreateThreadNow(function()\n        Wait(0)\n        print(source)\n    end)\nend)";
+    assert_eq!(codes(waited), ["fivem/source-after-yield"]);
+    let protected = "AddEventHandler('x', function()\n    Wait(0)\n    pcall(function() print(source) end)\nend)";
+    assert_eq!(codes(protected), ["fivem/source-after-yield"], "`pcall` runs its function after the `Wait`");
+    let later = "AddEventHandler('x', function()\n    SetTimeout(0, function() print(source) end)\nend)";
+    assert_eq!(codes(later), ["fivem/source-after-yield"]);
     let awaited = "AddEventHandler('x', function()\n    local r = MySQL.query.await('q')\n    print(source, r)\nend)";
     assert_eq!(
         codes_with(awaited, &{
@@ -935,6 +1283,16 @@ fn call_messages_with(
     others: &[(Option<Side>, &str)],
     config: &FileConfig,
 ) -> Vec<String> {
+    call_diagnostics_with(code, source, side, others, config).into_iter().map(|d| d.message).collect()
+}
+
+fn call_diagnostics_with(
+    code: &str,
+    source: &str,
+    side: Option<Side>,
+    others: &[(Option<Side>, &str)],
+    config: &FileConfig,
+) -> Vec<Diagnostic> {
     let chunk = parse(source);
     let resolution = resolve(&chunk);
     let summary = summarize(source, &chunk, &resolution);
@@ -955,6 +1313,7 @@ fn call_messages_with(
         manifest: &manifest,
         started_before: None,
         installed: None,
+        fxv2_natives: false,
     };
     let input = FileInput {
         source,
@@ -968,8 +1327,10 @@ fn call_messages_with(
         locale: None,
         relative_path: "",
         value_count: None,
+        native_arg: None,
+        takes_query: None,
     };
-    check_file(&input).into_iter().filter(|d| d.code == code).map(|d| d.message).collect()
+    check_file(&input).into_iter().filter(|d| d.code == code).collect()
 }
 
 #[test]
@@ -1158,10 +1519,13 @@ fn calls_with_more_arguments_than_parameters() {
         "---@param a number\n---@overload fun(a: number, b: string)\nlocal function f(a) end\nf(1, 'x')",
         "local function f(a) end\nf = print\nf(1, 2)",
         "local function f(a) end\n---@diagnostic disable-next-line: redundant-parameter\nf(1, 2)",
-        "SetEntityCoords(PlayerPedId(), 1.0, 2.0, 3.0, false, false, false, true, 1)",
     ] {
         assert_eq!(redundant(source), Vec::<String>::new(), "{source}");
     }
+    assert_eq!(
+        redundant("SetEntityCoords(PlayerPedId(), 1.0, 2.0, 3.0, false, false, false, true, 1)"),
+        ["'SetEntityCoords' is called with 9 arguments, but takes at most 8"]
+    );
 }
 
 #[test]
@@ -1326,8 +1690,12 @@ fn signatures_added_with_extend_count_beside_the_definitions() {
     );
     assert!(redundant_parameters("OnAction('bulk', print, 1)", Some(Side::Server), &both).is_empty());
     assert!(
-        redundant_parameters("print(GetPlayerName(1, 2, 3))", Some(Side::Client), &both).is_empty(),
-        "a function nothing defines keeps the checks it has"
+        redundant_parameters("print(GetPlayerName(1, 2))", Some(Side::Client), &both).is_empty(),
+        "a native takes the signature beside its own"
+    );
+    assert_eq!(
+        redundant_parameters("print(GetPlayerName(1, 2, 3))", Some(Side::Client), &both),
+        ["'GetPlayerName' is called with 3 arguments, but takes at most 2"]
     );
 }
 
@@ -1341,8 +1709,6 @@ fn values_the_linter_cannot_follow_are_not_checked() {
         "local t = {}\n---@param a number\nfunction t.f(a) end\nt.f = nil\nt.f()",
         // A parameter holds whatever the caller passed.
         "---@param cb fun(a: number)\nlocal function run(cb) cb() end",
-        // Natives and runtime functions are not defined by the resource.
-        "SetEntityCoords(PlayerPedId(), 1.0, 2.0, 3.0)",
     ] {
         assert_eq!(missing(source), Vec::<String>::new(), "{source}");
     }
@@ -1381,6 +1747,8 @@ fn findings_with(source: &str, code: &str, config: &FileConfig) -> Vec<(u32, Str
         locale: None,
         relative_path: "",
         value_count: None,
+        native_arg: None,
+        takes_query: None,
     };
     let lines = qbx_lua_syntax::LineIndex::new(source);
     check_file(&input)
@@ -1392,6 +1760,64 @@ fn findings_with(source: &str, code: &str, config: &FileConfig) -> Vec<(u32, Str
 
 fn reported_lines(source: &str, code: &str) -> Vec<u32> {
     findings(source, code).into_iter().map(|(line, _)| line).collect()
+}
+
+#[test]
+fn assignments_to_the_control_variable_of_a_for_loop() {
+    let source = "local t, total = {}, 0
+for i = 1, 3 do
+    i = i + 1
+end
+for key, value in pairs(t) do
+    key = tostring(key)
+    value = value + 1
+    total = total + value + #key
+end
+for i = 1, 3 do
+    local function bump()
+        i = i + 1
+    end
+    bump()
+end
+for i = 1, 3 do
+    total, i = i, total
+end
+for i = 1, 3 do
+    function i() end
+end
+for i = 1, 3 do
+    i += 10
+    total = total + i
+end
+for i = 1, 3 do
+    local i = i + 1
+    i = i + 1
+    total = total + i
+end
+for _, value in ipairs(t) do
+    for i = 1, value do
+        value = value - i
+    end
+end
+for i = 1, 3 do
+    t[i] = i
+    t.i = i
+end
+local i = 0
+for _ = 1, 3 do
+    i = i + 1
+end
+print(i)";
+    assert_eq!(reported_lines(source, "loop-variable-reassign"), [3, 6, 12, 17, 20, 23]);
+    let messages: Vec<String> = findings(source, "loop-variable-reassign").into_iter().map(|(_, m)| m).collect();
+    assert_eq!(messages[0], "cannot assign to 'i': Lua 5.5 makes the control variable of a for loop read-only");
+    assert_eq!(messages[1], "cannot assign to 'key': Lua 5.5 makes the control variable of a for loop read-only");
+    assert_eq!(
+        messages[5],
+        "compound assignment to 'i' changes the variable the for loop itself continues from in Lua 5.5, and a copy \
+         in Lua 5.4"
+    );
+    assert!(findings(source, "const-reassign").is_empty());
 }
 
 #[test]
@@ -1439,6 +1865,8 @@ for i = 10, n do print(i) end";
             locale: None,
             relative_path: "",
             value_count: None,
+            native_arg: None,
+            takes_query: None,
         };
         qbx_lua_analysis::apply_fixes(source, &check_file(&input)).0
     };
@@ -1861,6 +2289,8 @@ fn all_fixes(source: &str) -> String {
         locale: None,
         relative_path: "",
         value_count: None,
+        native_arg: None,
+        takes_query: None,
     };
     qbx_lua_analysis::apply_fixes(source, &check_file(&input)).0
 }
@@ -2283,4 +2713,194 @@ fn compile_time_constants_are_no_upvalues() {
     }
     let not_last = upvalue_source("  local k <const>, j = 1, 2\n", 150, 105, "      s = k\n");
     assert_eq!(reported_lines(&not_last, "too-many-upvalues").len(), 1);
+}
+
+#[test]
+fn calls_of_runtime_functions_and_natives_are_counted() {
+    let client = Some(Side::Client);
+    assert_eq!(
+        missing_parameters("print(string.rep())", client, &[]),
+        ["'string.rep' is called with 0 arguments, but needs 2; 's' (string|number) will be nil"]
+    );
+    assert_eq!(
+        redundant_parameters("print(string.upper('a', 'b'))", client, &[]),
+        ["'string.upper' is called with 2 arguments, but takes at most 1"]
+    );
+    let natives = "print(GetEntityCoords())\nprint(GetEntityRotation(1))";
+    let expected = [
+        "'GetEntityCoords' is called with 0 arguments, but needs 1; 'entity' (Entity) will be nil",
+        "'GetEntityRotation' is called with 1 argument, but needs 2; 'rotationOrder' (integer) will be nil",
+    ];
+    assert_eq!(missing_parameters(natives, client, &[]), expected);
+    assert_eq!(
+        redundant_parameters("print(GetPlayerPed(-1, true))", client, &[]),
+        ["'GetPlayerPed' is called with 2 arguments, but takes at most 1"]
+    );
+    let defined = [(client, "function GetEntityCoords() end")];
+    assert_eq!(
+        missing_parameters("print(GetEntityCoords())", client, &defined),
+        Vec::<String>::new(),
+        "a resource's own definition replaces the native"
+    );
+    // A vector fills a parameter for each of its parts, as the runtime spreads it, and an argument
+    // of no known kind may be a vector.
+    let vectors = "print(GetClosestVehicle(vector3(1, 2, 3), 5.0, 0, 70))
+                   print(GetClosestVehicle(vector3(1, 2, 3), 5.0))
+                   print(GetClosestVehicle(coords, 5.0, 0))
+                   print(GetClosestVehicle(pos.x, pos.y))";
+    assert_eq!(
+        missing_parameters(vectors, client, &[]),
+        [
+            "'GetClosestVehicle' is called with 2 arguments, which fill 4 parameters, but needs 6; 'modelHash' (Hash) will be nil",
+            // Values of no known kind that would leave parameters out even as vectors.
+            "'GetClosestVehicle' is called with 2 arguments, but needs 6; 'z' (number) will be nil",
+        ]
+    );
+    // With `strict`, each argument counts as one, as the fxv2 natives take them.
+    let strict = {
+        let mut config = FileConfig::default();
+        config.set_strict_default(true);
+        config
+    };
+    assert_eq!(
+        call_messages_with("missing-parameter", vectors, client, &[], &strict),
+        [
+            "'GetClosestVehicle' is called with 4 arguments, but needs 6; 'modelHash' (Hash) will be nil",
+            "'GetClosestVehicle' is called with 2 arguments, but needs 6; 'z' (number) will be nil",
+            "'GetClosestVehicle' is called with 3 arguments, but needs 6; 'radius' (number) will be nil",
+            "'GetClosestVehicle' is called with 2 arguments, but needs 6; 'z' (number) will be nil",
+        ]
+    );
+}
+
+#[test]
+fn invoke_native_calls_count_the_values_the_native_of_their_hash_takes() {
+    let config = FileConfig::default();
+    let messages = |code: &str, source: &str| call_messages_with(code, source, Some(Side::Client), &[], &config);
+    let calls = "Citizen.InvokeNative(0x49733E92263139D1)
+                 Citizen.InvokeNative(0x49733E92263139D1, veh, 5.0, Citizen.ResultAsInteger())
+                 Citizen.InvokeNative('0x49733E92263139D1', veh)
+                 Citizen.InvokeNative(0x49733E92263139D1, veh, 5.0, 1)
+                 Citizen.InvokeNative(0xC906A7DAB05C8D2B, vector3(1.0, 2.0, 3.0), Citizen.PointerValueFloat(), false)
+                 Citizen.InvokeNative(0xC906A7DAB05C8D2B, 1.0, 2.0, 3.0)
+                 Citizen.InvokeNative(0x12345678, 1, 2, 3)
+                 Citizen.InvokeNative(0x2746BD9D88C5C5D0, ped, Citizen.PointerValueInt(), Citizen.PointerValueInt(),
+                     Citizen.PointerValueFloat())";
+    assert_eq!(
+        messages("missing-parameter", calls),
+        [
+            "'Citizen.InvokeNative' passes 0 values to 'SetVehicleOnGroundProperly', which needs 1; 'vehicle' (Vehicle) \
+             will be 0",
+            // A pointer takes a marker.
+            "'Citizen.InvokeNative' passes 3 values to 'GetGroundZFor_3dCoord', which needs 4; 'groundZ' (number) will be \
+             a null pointer",
+        ]
+    );
+    // The `p1` that only the game native takes counts, and a result marker fills nothing. Pointer
+    // markers after a last pointer fill the struct it points to, as those of `GetPedHeadBlendData`.
+    assert_eq!(
+        messages("redundant-parameter", calls),
+        ["'Citizen.InvokeNative' passes 3 values to 'SetVehicleOnGroundProperly', which takes at most 2"]
+    );
+}
+
+#[test]
+fn arguments_that_only_the_game_native_takes_are_passed_through_invoke_native() {
+    let config = FileConfig::default();
+    let diagnostics =
+        |source: &str| call_diagnostics_with("redundant-parameter", source, Some(Side::Client), &[], &config);
+    let source = "SetVehicleOnGroundProperly(veh, 5.0)\nprint(GetPedPropIndex(ped, 0, 1))";
+    let found = diagnostics(source);
+    assert_eq!(
+        found[0].message,
+        "'SetVehicleOnGroundProperly' is called with 2 arguments, but takes at most 1: FiveM's Lua function drops the \
+         rest, though the game native also takes `p1` (number), which `Citizen.InvokeNative` passes"
+    );
+    let rewritten = |fix: &qbx_lua_analysis::Fix| {
+        let mut out = source.to_string();
+        let mut edits: Vec<_> = fix.edits.iter().collect();
+        edits.sort_by_key(|edit| std::cmp::Reverse(edit.span.start));
+        for edit in edits {
+            out.replace_range(edit.span.start as usize..edit.span.end as usize, &edit.new_text);
+        }
+        out
+    };
+    let fixes: Vec<_> = found.iter().map(|d| d.fix.clone().unwrap()).collect();
+    assert!(fixes.iter().all(|fix| fix.suggestion && fix.title == "Call through Citizen.InvokeNative"));
+    assert_eq!(
+        rewritten(&fixes[0]),
+        "Citizen.InvokeNative(0x49733E92263139D1, veh, 5.0)\nprint(GetPedPropIndex(ped, 0, 1))"
+    );
+    // It returns what the Lua function returns.
+    assert_eq!(
+        rewritten(&fixes[1]),
+        "SetVehicleOnGroundProperly(veh, 5.0)\nprint(Citizen.InvokeNative(0x898CC20EA75BACD8, ped, 0, 1, \
+         Citizen.ResultAsInteger()))"
+    );
+    assert_eq!(apply_fixes(source, &found), (source.to_string(), 0), "`--fix` applies no suggestion");
+
+    // A model name that the Lua function would hash gets no fix, and more arguments than the game
+    // native takes no hint.
+    let object = diagnostics("CreateObjectNoOffset('prop_bin_01a', 1.0, 2.0, 3.0, true, true, false, 0)");
+    assert!(
+        object[0].message.ends_with("takes `p7` (any), which `Citizen.InvokeNative` passes") && object[0].fix.is_none()
+    );
+    let more = diagnostics("SetVehicleOnGroundProperly(veh, 5.0, 1)");
+    assert_eq!(more[0].message, "'SetVehicleOnGroundProperly' is called with 3 arguments, but takes at most 1");
+}
+
+#[test]
+fn calls_may_leave_out_the_optional_parameters_of_natives() {
+    let client = Some(Side::Client);
+    // Booleans after the first parameter: the native reads the nil that the wrapper passes on as
+    // false.
+    let left_out = "print(GetEntityCoords(ped), GetVehiclePedIsIn(ped))
+                    SetEntityCoords(ped, 1.0, 2.0, 3.0)
+                    RegisterCommand('heal', function() end)
+                    SetNuiFocus(false)";
+    assert_eq!(missing_parameters(left_out, client, &[]), Vec::<String>::new());
+    // The first parameter, and those before one that is no boolean.
+    let needed = "SetNuiFocusKeepInput()
+                  print(GetEntityRotation(ped))
+                  print(GetResourceMetadata('res', 'version'))";
+    assert_eq!(
+        missing_parameters(needed, client, &[]),
+        [
+            "'SetNuiFocusKeepInput' is called with 0 arguments, but needs 1; 'keepInput' (boolean) will be nil",
+            "'GetEntityRotation' is called with 1 argument, but needs 2; 'rotationOrder' (integer) will be nil",
+            "'GetResourceMetadata' is called with 2 arguments, but needs 3; 'index' (integer) will be nil",
+        ]
+    );
+    assert_eq!(
+        missing_parameters("print(VerifyPasswordHash(password))", Some(Side::Server), &[]),
+        ["'VerifyPasswordHash' is called with 1 argument, but needs 2; 'hash' (string) will be nil"]
+    );
+
+    // With `strict`, a call passes each but the pointer that the wrapper takes as an initial value.
+    let strict = {
+        let mut config = FileConfig::default();
+        config.set_strict_default(true);
+        config
+    };
+    assert_eq!(
+        call_messages_with("missing-parameter", left_out, client, &[], &strict),
+        [
+            "'GetEntityCoords' is called with 1 argument, but needs 2; 'alive' (boolean) will be nil",
+            "'GetVehiclePedIsIn' is called with 1 argument, but needs 2; 'lastVehicle' (boolean) will be nil",
+            "'SetEntityCoords' is called with 4 arguments, but needs 8; 'alive' (boolean) will be nil",
+            "'RegisterCommand' is called with 2 arguments, but needs 3; 'restricted' (boolean) will be nil",
+            "'SetNuiFocus' is called with 1 argument, but needs 2; 'hasCursor' (boolean) will be nil",
+        ]
+    );
+    let pointer = "print(GetEntityPlayerIsFreeAimingAt(PlayerId()))";
+    assert_eq!(call_messages_with("missing-parameter", pointer, client, &[], &strict), Vec::<String>::new());
+    let defined = [(
+        client,
+        "---@param entity integer\n---@param alive boolean\n---@param extra number\nfunction GetEntityCoords(entity, alive, extra) end",
+    )];
+    assert_eq!(
+        call_messages_with("missing-parameter", "print(GetEntityCoords(ped))", client, &defined, &strict),
+        ["'GetEntityCoords' is called with 1 argument, but needs 2; 'alive' (boolean) will be nil"],
+        "the native keeps its signature beside a redefinition"
+    );
 }

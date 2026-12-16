@@ -3,12 +3,14 @@ use std::sync::Arc;
 use lsp_types::{Hover, HoverContents, HoverParams, Position};
 use qbx_fivem_data::{native, native_docs, Side};
 use qbx_lua_analysis::scope::{LocalId, LocalKind, Resolved};
-use qbx_lua_syntax::ast::{Expr, ExprKind};
+use qbx_lua_syntax::ast::{Chunk, Expr, ExprKind, Name, TableField};
+use qbx_lua_syntax::visit::{self, Visitor};
 use qbx_lua_syntax::{CommentKind, SmolStr, Span};
 use serde::{Deserialize, Serialize};
 
+use super::class_tables::typed_tables;
 use super::{lua_block, markdown, with_infer};
-use crate::callback_wrappers::{source_skip, target_of, Wrapper};
+use crate::callback_wrappers::{payload_start, target_of, Wrapper};
 use crate::document::Document;
 use crate::index::{
     instance_class, AliasDef, ClassDef, EventDef, EventFamily, EventKind, FileId, FileOrigin, SymbolKind,
@@ -269,8 +271,25 @@ fn value_overview(
 ) -> (String, Option<Vec<Type>>) {
     let bare = ty.without_nil();
     let owner = table_part(infer, &bare, 0);
-    let members = infer.members(&owner);
-    if members.is_empty() {
+    // An instance that `setmetatable` makes of a class from a table with fields of its own goes by
+    // the class, with the fields the class declares as it declares them, and the others after.
+    let (bare, owner, members) = match instance_parts(&owner) {
+        Some((class, own)) => {
+            let mut members = infer.members(&class);
+            let declared: Vec<SmolStr> = members.iter().map(|member| member.name.clone()).collect();
+            members.extend(infer.members(&Type::union(own)).into_iter().filter(|m| !declared.contains(&m.name)));
+            (class.clone(), class, members)
+        }
+        None => {
+            let members = infer.members(&owner);
+            (bare, owner, members)
+        }
+    };
+    // A value of several classes lists no fields, as one block would mix theirs, as those of a
+    // `vector3` with those of a `Camera`. The tables a file writes out merge, as they hold the same.
+    let several =
+        matches!(&owner, Type::Union(parts) if parts.iter().filter(|part| matches!(part, Type::Named(..))).count() > 1);
+    if members.is_empty() || several {
         let value = literal.map(|l| format!(" = {l}")).unwrap_or_default();
         return (format!("{prefix}{name}: {}{value}", shown_type(infer, ty)), None);
     }
@@ -280,6 +299,9 @@ fn value_overview(
     // as `number|ArrayLike<number>`, unless one is a table whose fields only the overview names.
     let label = match &bare {
         Type::Named(..) => format!("{bare}{optional} "),
+        Type::GlobalTable(path) if instance_class(path).is_some() => {
+            format!("{}{optional} ", instance_class(path).unwrap_or_default())
+        }
         Type::Union(types) if !types.iter().any(is_table_value) => format!("{ty} "),
         _ => String::new(),
     };
@@ -333,10 +355,10 @@ impl Overview<'_, '_> {
                 Type::Fun(_) if !self.detail.reaches(from + 1) => self.out.push_str("function"),
                 Type::GlobalTable(path) => self.table(path, from + 1, indent),
                 // Tables that several files assign merge into a bare `table`, while reading the
-                // field finds the one the index holds, as hovering it does.
-                Type::Table => match self.infer.member(owner, &member.name).map(|info| info.ty) {
-                    Some(Type::GlobalTable(path)) => self.table(&path, from + 1, indent),
-                    _ => self.out.push_str("table"),
+                // field finds the ones the index holds, as hovering it does: the first is written out.
+                Type::Table => match self.infer.member(owner, &member.name).and_then(|info| first_table(&info.ty)) {
+                    Some(path) => self.table(&path, from + 1, indent),
+                    None => self.out.push_str("table"),
                 },
                 other => {
                     self.shown.push(other.clone());
@@ -386,6 +408,15 @@ impl Overview<'_, '_> {
     }
 }
 
+/// The path of the table the index holds that `ty` is, or the first of a union of them.
+fn first_table(ty: &Type) -> Option<SmolStr> {
+    match ty {
+        Type::GlobalTable(path) => Some(path.clone()),
+        Type::Union(parts) => parts.iter().find_map(first_table),
+        _ => None,
+    }
+}
+
 /// Whether `ty` is a table that a hover shows by its fields alone, such as `{ name: string }` or
 /// the table a local holds, rather than by a name.
 fn is_table_value(ty: &Type) -> bool {
@@ -402,6 +433,20 @@ fn shown_type(infer: &Infer, ty: &Type) -> Type {
         },
         _ => ty.clone(),
     }
+}
+
+/// The class and the tables of its own of an instance that `setmetatable` makes of a class from a
+/// table with fields of its own, which `Infer::instance_type` gives as a union of them.
+fn instance_parts(ty: &Type) -> Option<(Type, Vec<Type>)> {
+    let Type::Union(types) = ty else { return None };
+    let is_class = |part: &&Type| match part {
+        Type::GlobalTable(path) => instance_class(path).is_some(),
+        other => matches!(other, Type::Named(..)),
+    };
+    let (classes, own): (Vec<&Type>, Vec<&Type>) = types.iter().partition(is_class);
+    let [class] = classes.as_slice() else { return None };
+    let held = !own.is_empty() && own.iter().all(|part| matches!(part, Type::Shape(_) | Type::Table));
+    held.then(|| ((*class).clone(), own.into_iter().cloned().collect()))
 }
 
 /// The parts of `ty` whose members a hover lists. `"male"|"female"`, or an alias of it, is shown as
@@ -605,9 +650,9 @@ fn local_hover(infer: &Infer, detail: &mut Detail, id: LocalId, offset: u32, cal
     out
 }
 
-fn native_hover(name: &str, side: Option<Side>) -> Option<String> {
+fn native_hover(infer: &Infer, name: &str, side: Option<Side>) -> Option<String> {
     let native = native(name)?.on(side);
-    let mut out = lua_block(&native.signature());
+    let mut out = lua_block(&infer.native_signature(&native));
     let canonical = native.alias_of.map(|target| format!(" · alias of `{target}`")).unwrap_or_default();
     out.push_str(&format!(
         "\n\n*{} native* · `{}` · `{}`{canonical}",
@@ -615,11 +660,113 @@ fn native_hover(name: &str, side: Option<Side>) -> Option<String> {
         native.namespace,
         native.hash
     ));
+    let extras: Vec<String> = native.extra_params().map(|param| format!("`{}: {}`", param.name, param.ty)).collect();
+    if !extras.is_empty() {
+        out.push_str(&format!(
+            "\n\nThe game native also takes {}, which FiveM's Lua function does not pass, but \
+             `Citizen.InvokeNative({}, ...)` does, as [NativeDB](https://github.com/alloc8or/gta5-nativedb-data) lists \
+             its parameters.",
+            extras.join(", "),
+            native.hash
+        ));
+    }
     if let Some(docs) = native_docs(name) {
         out.push_str("\n\n");
         out.push_str(&docs);
     }
     Some(out)
+}
+
+/// The hover of the key that a table constructor sets at `offset`, as the `entities` of
+/// `{ entities = {} }`: the field it fills of the type the table has to be, as reading the field
+/// shows it, or else the type of the value, as lua-language-server shows it.
+fn table_key_hover(infer: &Infer, detail: &mut Detail, doc: &Document, offset: u32) -> Option<(String, Span)> {
+    let mut finder = KeyFinder { offset, found: None };
+    finder.visit_block(&doc.chunk.block);
+    let (table, key, value) = finder.found?;
+    let owner = table_owner(infer, &doc.chunk, table);
+    let declared = owner.as_ref().and_then(|owner| Some((owner, infer.member(owner, &key.text)?)));
+    let text = match declared {
+        Some((owner @ Type::Named(..), info)) => member_hover(infer, detail, &info, owner),
+        Some((_, info)) => member_hover(infer, detail, &info, &Type::GlobalTable("%".into())),
+        None => {
+            let literal = matches!(
+                value.unparen().kind,
+                ExprKind::String(_) | ExprKind::Number(_) | ExprKind::True | ExprKind::False
+            );
+            let literal = literal.then(|| &doc.text[value.span.start as usize..value.span.end as usize]);
+            let ty = infer.expr(value).widen();
+            lua_block(&describe_value(infer, detail, "(field) ", &key.text, &ty, literal))
+        }
+    };
+    Some((text, key.span))
+}
+
+/// The key of a table constructor at an offset, with the innermost table that sets it and the value
+/// it is given.
+struct KeyFinder<'a> {
+    offset: u32,
+    found: Option<(&'a Expr, &'a Name, &'a Expr)>,
+}
+
+impl<'a> Visitor<'a> for KeyFinder<'a> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if !expr.span.contains_inclusive(self.offset) {
+            return;
+        }
+        if let ExprKind::Table(fields) = &expr.kind {
+            for field in fields {
+                if let TableField::Named { name, value } = field {
+                    if name.span.contains_inclusive(self.offset) {
+                        self.found = Some((expr, name, value));
+                    }
+                }
+            }
+        }
+        visit::walk_expr(self, expr);
+    }
+}
+
+/// The type that the table constructor `table` has to be: the class or table type that where it is
+/// written declares, as `typed_tables` finds them, or the class that a `setmetatable` call it is
+/// given to makes it an instance of.
+fn table_owner(infer: &Infer, chunk: &Chunk, table: &Expr) -> Option<Type> {
+    let (classes, types) = typed_tables(infer, chunk);
+    if let Some(found) = classes.iter().find(|found| found.table.span == table.span) {
+        let name = TypeName { text: found.class.clone(), origin: Some(found.from) };
+        return Some(Type::Named(name, found.args.clone()));
+    }
+    if let Some(found) = types.iter().find(|found| found.table.span == table.span) {
+        return Some(found.ty.clone());
+    }
+    struct Setmetatable<'a> {
+        table: Span,
+        metatable: Option<&'a Expr>,
+    }
+    impl<'a> Visitor<'a> for Setmetatable<'a> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let ExprKind::Call { callee, args, .. } = &expr.kind {
+                if callee.dotted_path().as_deref() == Some("setmetatable")
+                    && args.first().is_some_and(|first| first.unparen().span == self.table)
+                {
+                    self.metatable = args.get(1);
+                }
+            }
+            visit::walk_expr(self, expr);
+        }
+    }
+    let mut call = Setmetatable { table: table.span, metatable: None };
+    call.visit_block(&chunk.block);
+    infer.instances_made_by(call.metatable?)
+}
+
+/// The hover of the hash that a call of `Citizen.InvokeNative` is given at `offset`: that of the
+/// native it calls.
+fn invoked_hover(infer: &Infer, doc: &Document, offset: u32) -> Option<(String, Span)> {
+    let call = locate(&doc.chunk, offset).call?;
+    let hash = call.args.first().filter(|hash| hash.span.contains(offset))?;
+    let native = infer.invoked_native(call.base, call.args)?;
+    Some((native_hover(infer, native.name, Some(native.side))?, hash.span))
 }
 
 fn global_hover(
@@ -632,7 +779,7 @@ fn global_hover(
 ) -> Option<String> {
     let symbols = ws.index.globals_named(name, infer.ctx.file);
     let Some((file, symbol)) = infer.preferred_global(&symbols) else {
-        if let Some(hover) = native_hover(name, infer.side_at(at)) {
+        if let Some(hover) = native_hover(infer, name, infer.side_at(at)) {
             return Some(hover);
         }
         let ty = infer.global_type_at(name, Some(at));
@@ -643,6 +790,8 @@ fn global_hover(
         Type::Unknown => symbol.ty.clone(),
         resolved => resolved,
     };
+    // What the guards around the read tell, as for `if TabletId then`.
+    let ty = infer.global_narrowed(name, at, ty, false);
     let mut out = lua_block(&describe_value(infer, detail, "(global) ", name, &ty, symbol.literal.as_deref()));
     if let Some(doc) = &symbol.doc {
         out.push_str("\n\n");
@@ -915,7 +1064,7 @@ pub(super) fn event_handler_signature(event: &EventDef) -> Option<String> {
     if let EventFamily::Custom(_) = event.family {
         // What a caller passes, and what `await` returns.
         let mut payload = handler.clone();
-        payload.params.drain(..source_skip(event, handler));
+        payload.params.drain(..payload_start(event, handler));
         return Some(payload.signature(""));
     }
     if !matches!(event.family, EventFamily::QbCore | EventFamily::Esx) {
@@ -1019,7 +1168,10 @@ pub fn hover(ws: &Workspace, doc: &Document, position: Position, level: u32) -> 
     let mut detail = Detail::new(level);
     let (text, span) = with_infer(ws, doc, |infer| {
         let Some(target) = target_at(infer, doc, offset) else {
-            return super::native_argument::hover(ws, doc, offset).or_else(|| string_hover(ws, infer, doc, offset));
+            return table_key_hover(infer, &mut detail, doc, offset)
+                .or_else(|| super::native_argument::hover(ws, doc, offset))
+                .or_else(|| invoked_hover(infer, doc, offset))
+                .or_else(|| string_hover(ws, infer, doc, offset));
         };
         let called = called_overload(infer, doc, offset);
         let detail = &mut detail;

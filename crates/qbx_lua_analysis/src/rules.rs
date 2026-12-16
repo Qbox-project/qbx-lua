@@ -9,6 +9,7 @@ pub enum Category {
     FiveM,
     Manifest,
     Security,
+    Sql,
 }
 
 impl Category {
@@ -21,6 +22,7 @@ impl Category {
             Category::FiveM => "fivem",
             Category::Manifest => "manifest",
             Category::Security => "security",
+            Category::Sql => "sql",
         }
     }
 }
@@ -122,6 +124,7 @@ pub const CAST_LOCAL_TYPE: &str = "cast-local-type";
 /// Reported by qbx-lua-ls, which infers the types; the linter itself has no type information.
 pub const NO_UNKNOWN: &str = "no-unknown";
 pub const CONST_REASSIGN: &str = "const-reassign";
+pub const LOOP_VARIABLE_REASSIGN: &str = "loop-variable-reassign";
 /// Reported by qbx-lua-ls, which infers the types; the linter itself has no type information.
 pub const CLOSE_NON_OBJECT: &str = "close-non-object";
 pub const SELF_ASSIGNMENT: &str = "self-assignment";
@@ -161,6 +164,8 @@ pub const RESOURCE_NOT_FOUND: &str = "fivem/resource-not-found";
 pub const CLIENT_SUPPLIED_SOURCE: &str = "security/client-supplied-source";
 pub const UNVALIDATED_EVENT_ARGUMENT: &str = "security/unvalidated-event-argument";
 pub const SQL_CONCATENATION: &str = "security/sql-concatenation";
+pub const SQL_UNQUOTED_RESERVED_WORD: &str = "sql/unquoted-reserved-word";
+pub const SQL_RESERVED_IN_OTHER_DATABASE: &str = "sql/reserved-in-other-database";
 pub const UNKNOWN_LOCALE_KEY: &str = "qbox/unknown-locale-key";
 pub const UNUSED_LOCALE_KEY: &str = "qbox/unused-locale-key";
 
@@ -218,6 +223,7 @@ pub static RULES: &[Rule] = &[
     rule(CAST_LOCAL_TYPE, Correctness, WARN, false, "A local without @type or @param is given a value that the type of the value it is declared with does not take, such as a string after `local speed = 5` (language server only)."),
     rule(NO_UNKNOWN, Style, OFF, false, "A parameter, local or loop variable has no type, or a value of unknown type goes where a type is declared (language server only)."),
     rule(CONST_REASSIGN, Correctness, ERROR, false, "A <const> or <close> local is assigned to."),
+    rule(LOOP_VARIABLE_REASSIGN, Correctness, ERROR, false, "The control variable of a for loop is assigned to, which Lua 5.5, the Lua of FiveM for GTA V Enhanced, does not compile."),
     rule(CLOSE_NON_OBJECT, Correctness, WARN, false, "A <close> local has no value, or one that cannot be closed, such as a number or a string (language server only)."),
     rule(SELF_ASSIGNMENT, Suspicious, WARN, false, "A variable is assigned to itself."),
     rule(SELF_COMPARISON, Suspicious, WARN, false, "Both sides of a comparison are the same expression."),
@@ -232,7 +238,7 @@ pub static RULES: &[Rule] = &[
     rule(DEPRECATED, Style, WARN, false, "A deprecated runtime function is used or, in the language server, a global, field or method whose definitions are all marked @deprecated."),
     rule(LOOP_NEVER_YIELDS, FiveM, ERROR, false, "An infinite loop has no Wait and will freeze the game or server thread."),
     rule(SOURCE_AFTER_YIELD, FiveM, WARN, false, "The global 'source' is read after a yield or inside a deferred callback, where it may belong to another event."),
-    rule(NATIVE_WRONG_SIDE, FiveM, ERROR, false, "A native or runtime global is used on a side that lacks it, such as a client-only native in a server script, the server's `os` and `io` libraries in a client script, or a name of one side in unguarded shared code that runs while the script loads, or anywhere with `strict`."),
+    rule(NATIVE_WRONG_SIDE, FiveM, ERROR, false, "A native or runtime global is used on a side that lacks it, such as a client-only native in a server script, the server's `os` and `io` libraries in a client script, the client's `Citizen.GetNative` in a server script, or a name of one side in unguarded shared code that runs while the script loads, or anywhere with `strict`."),
     rule(CITIZEN_PREFIX, FiveM, INFO, true, "Citizen.Wait/CreateThread/SetTimeout have shorter global aliases."),
     rule(HASH_LITERAL, Performance, INFO, true, "GetHashKey/joaat of a string literal can be a compile-time `hash` literal."),
     rule(DEPRECATED_NATIVE_USAGE, Performance, INFO, true, "A slow legacy native pattern has a faster modern replacement."),
@@ -254,10 +260,28 @@ pub static RULES: &[Rule] = &[
     rule(CLIENT_SUPPLIED_SOURCE, Security, WARN, false, "A server net event takes the player id as an argument; clients can send any id, use the global 'source'."),
     rule(UNVALIDATED_EVENT_ARGUMENT, Security, WARN, false, "A value sent by a client reaches a sensitive call (money, items, commands, code loading) without ever being checked."),
     rule(SQL_CONCATENATION, Security, WARN, false, "A SQL query is built by concatenating or formatting values into it instead of using ? placeholders."),
+    rule(SQL_UNQUOTED_RESERVED_WORD, Sql, WARN, true, "A name in a query, such as a column, is a word the database reserves and has no backticks, so the query fails."),
+    rule(SQL_RESERVED_IN_OTHER_DATABASE, Sql, OFF, true, "A name in a query, such as a column, is a word that only the other of MariaDB and MySQL reserves and has no backticks, so the query fails there."),
     rule(UNKNOWN_LOCALE_KEY, Correctness, WARN, false, "locale() is called with a key that the resource's locale file does not define."),
     rule(UNUSED_LOCALE_KEY, Style, INFO, false, "A key of the locale file is never used by the resource's Lua code."),
 ];
 
 pub fn find(code: &str) -> Option<&'static Rule> {
     RULES.iter().find(|r| r.code == code)
+}
+
+/// Rules that report a narrower case of another rule's finding, with that rule: an undefined global
+/// that a library the manifest does not load provides is reported as `fivem/import-not-declared`,
+/// where lua-language-server reports `undefined-global`. What turns the broader rule off, a
+/// suppression comment or a lua-language-server setting, turns the narrower one off too.
+const NARROWER: &[(&str, &str)] = &[(IMPORT_NOT_DECLARED, UNDEFINED_GLOBAL)];
+
+/// The rule whose finding `code` reports a narrower case of, if any.
+pub fn broader(code: &str) -> Option<&'static str> {
+    NARROWER.iter().find(|(narrow, _)| *narrow == code).map(|(_, broad)| *broad)
+}
+
+/// The rules that report narrower cases of the finding of `code`.
+pub fn narrower(code: &str) -> impl Iterator<Item = &'static str> + '_ {
+    NARROWER.iter().filter(move |(_, broad)| *broad == code).map(|(narrow, _)| *narrow)
 }
