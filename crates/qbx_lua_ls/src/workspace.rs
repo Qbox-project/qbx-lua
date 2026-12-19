@@ -44,6 +44,7 @@ pub struct Workspace {
     pub index: Index,
     pub roots: Vec<PathBuf>,
     pub library: Vec<PathBuf>,
+    pub ignore_dir: Vec<String>,
     pub lint_config: Config,
     /// The editor's `strict` setting, which the configuration file overrides.
     pub strict_setting: Option<bool>,
@@ -54,10 +55,14 @@ pub struct Workspace {
     resource_roots: FxHashMap<PathBuf, Option<PathBuf>>,
 }
 
-fn cfg_convars(roots: &[PathBuf]) -> Vec<SmolStr> {
+fn cfg_convars(roots: &[PathBuf], config: &Config) -> Vec<SmolStr> {
     let mut names: Vec<SmolStr> = Vec::new();
     for root in roots {
-        let files = walkdir::WalkDir::new(root).max_depth(2).into_iter().flatten();
+        let files = walkdir::WalkDir::new(root)
+            .max_depth(2)
+            .into_iter()
+            .filter_entry(|entry| !config.workspace_excludes(entry.path()))
+            .flatten();
         for entry in files.filter(|e| e.path().extension().is_some_and(|ext| ext == "cfg")) {
             let Ok(text) = read_source(entry.path()) else { continue };
             for line in text.lines() {
@@ -121,13 +126,18 @@ impl Workspace {
         self.lint_config.strict_at(path).or(self.strict_setting).unwrap_or(false)
     }
 
+    pub fn reload_config(&mut self) {
+        self.lint_config = self.roots.first().map(|root| Config::discover(root)).unwrap_or_default();
+        self.lint_config.set_workspace_excludes(&self.roots, &self.ignore_dir);
+    }
+
     pub fn scan(&mut self) -> ScanStats {
         let started = std::time::Instant::now();
         let mut stats = ScanStats::default();
         self.index.clear_workspace();
         self.locator = ResourceLocator::default();
         self.resource_roots.clear();
-        self.lint_config = self.roots.first().map(|root| Config::discover(root)).unwrap_or_default();
+        self.reload_config();
         let roots: Vec<(PathBuf, FileOrigin)> = self
             .roots
             .iter()
@@ -148,7 +158,7 @@ impl Workspace {
         stats.files += self.index_dependencies();
         self.link_imports();
         self.reindex_all();
-        self.cfg_convars = cfg_convars(&self.roots);
+        self.cfg_convars = cfg_convars(&self.roots, &self.lint_config);
         stats.resources = self.index.resources.len();
         stats.millis = started.elapsed().as_millis();
         stats
@@ -186,6 +196,9 @@ impl Workspace {
                 continue;
             }
             let Some(root) = self.locator.locate(&from, &name) else { continue };
+            if self.lint_config.workspace_excludes(&root) {
+                continue;
+            }
             self.ensure_resource(&root);
             for path in lua_files_under(&root, &self.lint_config) {
                 if !is_manifest_file(&path) && self.index_path(&path, FileOrigin::Library, None) {
@@ -201,6 +214,9 @@ impl Workspace {
             return Some(id as ResourceId);
         }
         let manifest_path = manifest_path(root)?;
+        if self.lint_config.workspace_excludes(&manifest_path) {
+            return None;
+        }
         let source = read_source(&manifest_path).ok()?;
         let manifest = Manifest::from_chunk(&parse(&source));
         let name = SmolStr::new(root.file_name()?.to_string_lossy());
@@ -217,6 +233,9 @@ impl Workspace {
     }
 
     pub fn reload_manifest(&mut self, manifest_file: &Path) {
+        if self.lint_config.workspace_excludes(manifest_file) {
+            return;
+        }
         self.resource_roots.clear();
         let Some(root) = manifest_file.parent() else { return };
         let Some(id) = self.index.resources.iter().position(|r| r.root == root) else {

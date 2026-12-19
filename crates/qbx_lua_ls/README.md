@@ -593,6 +593,7 @@ Send this object directly as LSP `initializationOptions`:
 ```json
 {
   "library": [],
+  "workspace": { "ignoreDir": [] },
   "diagnostics": {
     "enable": true,
     "workspace": true,
@@ -603,6 +604,11 @@ Send this object directly as LSP `initializationOptions`:
   "semanticTokens": { "enable": true }
 }
 ```
+
+Set `workspace.ignoreDir` to skip files and folders during indexing and diagnostics.
+For example, `["[dev]", "*.generated.lua", "resources/**/scratch"]` skips the literal
+`[dev]` category and generated Lua files anywhere, plus scratch folders under `resources`.
+Changing the list rebuilds the index, including unsaved edits.
 
 For `workspace/didChangeConfiguration`, put the same object in `settings.qbxLua` or directly in
 `settings`. Restart the server after changing `library`. A discovered `qbxlint.toml` supplies

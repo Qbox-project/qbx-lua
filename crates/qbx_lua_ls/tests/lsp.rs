@@ -10561,6 +10561,47 @@ fn qbxlint_toml_sets_strict_per_folder_over_the_editor() {
 }
 
 #[test]
+fn workspace_ignore_dir_skips_dependencies_and_updates_open_and_closed_files() {
+    let options = json!({ "workspace": { "ignoreDir": ["[core]"] } });
+    let mut client = Client::start_with_options(fixture_root(), json!({}), options);
+    let resource = |client: &mut Client, relative: &str| {
+        client.request("qbx/fileInfo", json!({ "uri": client.uri(relative) }))["resource"].clone()
+    };
+    let dependency = "[core]/mylib/init.lua";
+    let closed = SERVER;
+    assert_eq!(resource(&mut client, dependency), Value::Null, "a manifest import cannot undo an exclusion");
+    assert_eq!(resource(&mut client, CLIENT), "myresource");
+    client.open_with(CLIENT, "print(UnresolvedInUnsavedText)");
+    assert!(!client.diagnostics_for(CLIENT).is_empty());
+    assert!(!client.diagnostics_for(closed).is_empty());
+
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "qbxLua": { "workspace": { "ignoreDir": ["myresource/**/main.lua"] } } } }),
+    );
+    assert_eq!(resource(&mut client, dependency), "mylib");
+    assert_eq!(resource(&mut client, CLIENT), Value::Null);
+    assert!(client.diagnostics_for(CLIENT).is_empty());
+    assert!(client.diagnostics_for(closed).is_empty());
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [
+            { "uri": client.uri("qbxlint.toml"), "type": 2 },
+            { "uri": client.uri(closed), "type": 2 }
+        ] }),
+    );
+    client.request("qbx/reindex", Value::Null);
+    assert_eq!(resource(&mut client, closed), Value::Null);
+    assert!(client.diagnostics_for(CLIENT).is_empty());
+
+    client.notify("workspace/didChangeConfiguration", json!({ "settings": { "workspace": { "ignoreDir": [] } } }));
+    assert_eq!(resource(&mut client, CLIENT), "myresource");
+    let restored = findings(&mut client, CLIENT, &["undefined-global"]);
+    assert!(restored.iter().any(|(_, _, message)| message.contains("UnresolvedInUnsavedText")));
+    assert!(!client.diagnostics_for(closed).is_empty());
+}
+
+#[test]
 fn nested_qbxlint_toml_files_combine_with_those_of_the_folders_above() {
     struct Fixture(PathBuf);
     impl Drop for Fixture {
