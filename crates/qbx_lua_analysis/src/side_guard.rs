@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use qbx_fivem_data::Side;
 use qbx_lua_syntax::ast::*;
 use qbx_lua_syntax::visit::{self, Visitor};
@@ -5,10 +7,11 @@ use qbx_lua_syntax::{SmolStr, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::env::builtins;
+use crate::scope::{self, Resolution, Resolved};
 
 /// Parts of a file that only run on one side, whatever the manifest says about the file:
 /// the branches of `if IsDuplicityVersion() then ... else ... end`, of `lib.context == 'server'`,
-/// of `if os then`, which only the server opens, or of a local that holds the context as ox_lib's
+/// of `if os then`, which only the server opens unless `os` is a local, or of a local that holds the context as ox_lib's
 /// `IsDuplicityVersion() and 'server' or 'client'` does, or a field of a local table built with
 /// one, as `context.isServer` of `local context = { isServer = IsDuplicityVersion() }`, the code
 /// after `if not IsDuplicityVersion() then return end`, the right side of `IsDuplicityVersion() and ...`, and the
@@ -27,7 +30,7 @@ impl SideRegions {
     }
 
     pub fn of_chunk(chunk: &Chunk) -> Self {
-        let mut flags = Flags::default();
+        let mut flags = Flags { names: Names::new(chunk) };
         flags.visit_block(&chunk.block);
         let mut finder = Finder { names: flags.names, regions: Vec::new() };
         finder.visit_block(&chunk.block);
@@ -73,6 +76,23 @@ fn is_duplicity_call(expr: &Expr) -> bool {
 /// script tests for to tell the side it runs on.
 fn library_side(name: &str) -> Option<Side> {
     builtins().get(name).filter(|global| global.library && global.side != Side::Shared).map(|global| global.side)
+}
+
+/// Tells the libraries of one side from the locals that take their names, as the `os` of
+/// `local os, x, y = World3dToScreen2d(...)`. The scopes are resolved the first time such a name
+/// is tested, which few files do.
+struct Libraries<'a> {
+    chunk: &'a Chunk,
+    resolution: OnceCell<Resolution>,
+}
+
+impl Libraries<'_> {
+    /// The side of the library that `name` reads, unless a local shadows it there.
+    fn side(&self, name: &Name) -> Option<Side> {
+        let side = library_side(&name.text)?;
+        let resolution = self.resolution.get_or_init(|| scope::resolve(self.chunk));
+        matches!(resolution.resolve_at(name.span.start), Some(Resolved::Global(_))).then_some(side)
+    }
 }
 
 /// Whether `source` may test for such a library: it names one other than to reach a field of it.
@@ -130,7 +150,7 @@ fn side_when_true(cond: &Expr, names: &Names) -> Option<(Side, bool)> {
     }
     match &cond.kind {
         ExprKind::Name(name) => {
-            names.flags.get(&name.text).copied().or_else(|| library_side(&name.text)).map(|side| (side, true))
+            names.flags.get(&name.text).copied().or_else(|| names.libraries.side(name)).map(|side| (side, true))
         }
         ExprKind::Field { .. } => names.flags.get(cond.dotted_path()?.as_str()).map(|side| (*side, true)),
         ExprKind::Unary { op: UnOp::Not, expr } => {
@@ -168,18 +188,27 @@ fn fallback_side(lhs: &Expr, names: &Names) -> Option<Side> {
 
 /// Names such as `local isServer = IsDuplicityVersion()`, and those that hold the name of the side,
 /// as `local context = IsDuplicityVersion() and 'server' or 'client'` does.
-#[derive(Default)]
-struct Names {
+struct Names<'a> {
     flags: FxHashMap<SmolStr, Side>,
     contexts: FxHashSet<SmolStr>,
+    libraries: Libraries<'a>,
 }
 
-#[derive(Default)]
-struct Flags {
-    names: Names,
+impl<'a> Names<'a> {
+    fn new(chunk: &'a Chunk) -> Self {
+        Self {
+            flags: FxHashMap::default(),
+            contexts: FxHashSet::default(),
+            libraries: Libraries { chunk, resolution: OnceCell::new() },
+        }
+    }
 }
 
-impl Flags {
+struct Flags<'a> {
+    names: Names<'a>,
+}
+
+impl Flags<'_> {
     fn record(&mut self, name: &SmolStr, value: &Expr) {
         if is_context_value(value, &self.names) {
             self.names.contexts.insert(name.clone());
@@ -189,7 +218,7 @@ impl Flags {
     }
 }
 
-impl<'ast> Visitor<'ast> for Flags {
+impl<'ast> Visitor<'ast> for Flags<'_> {
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         match &stmt.kind {
             StmtKind::Local { names, exprs, .. } if names.len() == 1 && exprs.len() == 1 => {
@@ -213,17 +242,17 @@ impl<'ast> Visitor<'ast> for Flags {
     }
 }
 
-struct Finder {
-    names: Names,
+struct Finder<'a> {
+    names: Names<'a>,
     regions: Vec<(Span, Side)>,
 }
 
-impl Finder {
+impl Finder<'_> {
     /// Puts the libraries that `cond` tests for, as the `os` of `if os then`, on the side that has
     /// them, since testing for one reads nil on the other side.
     fn tested_libraries(&mut self, cond: &Expr) {
         match &cond.unparen().kind {
-            ExprKind::Name(name) => self.regions.extend(library_side(&name.text).map(|side| (name.span, side))),
+            ExprKind::Name(name) => self.regions.extend(self.names.libraries.side(name).map(|side| (name.span, side))),
             ExprKind::Unary { op: UnOp::Not, expr } => self.tested_libraries(expr),
             ExprKind::Binary { op: BinOp::And | BinOp::Or, lhs, rhs, .. } => {
                 self.tested_libraries(lhs);
@@ -245,7 +274,7 @@ impl Finder {
     }
 }
 
-impl<'ast> Visitor<'ast> for Finder {
+impl<'ast> Visitor<'ast> for Finder<'_> {
     fn visit_block(&mut self, block: &'ast Block) {
         for stmt in &block.stmts {
             self.visit_stmt(stmt);

@@ -13,16 +13,31 @@ pub struct BuiltinGlobal {
     pub side: Side,
     /// Whether it is a Lua standard library, such as `os`, rather than a CfxLua addition.
     pub library: bool,
-    pub fields: FxHashSet<SmolStr>,
+    /// The fields the stubs define on it, with the side of the stubs that define each: `Shared` for
+    /// one that the stubs of both sides define, and `Client` for the `Citizen.GetNative` that only
+    /// the client has.
+    pub fields: FxHashMap<SmolStr, Side>,
     pub deprecated: bool,
     pub deprecated_fields: FxHashSet<SmolStr>,
+}
+
+impl BuiltinGlobal {
+    pub fn has_field(&self, field: &str) -> bool {
+        self.fields.contains_key(field)
+    }
+
+    /// The side that has `field`, when the stubs define it.
+    pub fn field_side(&self, field: &str) -> Option<Side> {
+        self.fields.get(field).copied()
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Builtins {
     globals: FxHashMap<SmolStr, BuiltinGlobal>,
-    /// The signatures of the functions the stubs declare, by dotted path, such as `os.time`.
-    functions: FxHashMap<SmolStr, Arc<FunType>>,
+    /// The signatures of the functions the stubs define, by dotted path such as `string.rep`, with
+    /// the side of the stub of each.
+    functions: FxHashMap<SmolStr, Vec<(Side, Arc<FunType>)>>,
 }
 
 /// Library tables whose field set is fully known, so reading anything else is a bug.
@@ -47,16 +62,19 @@ impl Builtins {
         self.globals.iter()
     }
 
-    /// The signature the stubs declare for the runtime function at the dotted `path`.
-    pub fn function(&self, path: &str) -> Option<&Arc<FunType>> {
-        self.functions.get(path)
+    /// The signatures that the stubs of code on `side` declare for the function at `path`, such as
+    /// `string.rep` or `print`.
+    pub fn functions(&self, path: &str, side: Option<Side>) -> impl Iterator<Item = &Arc<FunType>> {
+        let script_side = side.unwrap_or(Side::Shared);
+        let defined = self.functions.get(path).into_iter().flatten();
+        defined.filter(move |(stub_side, _)| stub_side.is_available_on(script_side)).map(|(_, fun)| fun)
     }
 
     fn entry(&mut self, name: &SmolStr, side: Side, library: bool) -> &mut BuiltinGlobal {
         self.globals.entry(name.clone()).or_insert_with(|| BuiltinGlobal {
             side,
             library,
-            fields: FxHashSet::default(),
+            fields: FxHashMap::default(),
             deprecated: false,
             deprecated_fields: FxHashSet::default(),
         })
@@ -76,7 +94,7 @@ impl Builtins {
                     let fields: Vec<&str> = name.path.iter().chain(&name.method).map(|n| n.text.as_str()).collect();
                     if let Some(path) = global_key(&name.base.text, &fields) {
                         let signature = defined(source, &chunk.comments, stmt.span.start, func, name.method.is_some());
-                        self.functions.entry(path).or_insert(signature);
+                        self.functions.entry(path).or_default().push((stub.side, signature));
                     }
                 }
                 StmtKind::Assign { targets, .. } => {
@@ -101,7 +119,10 @@ impl Builtins {
         let global = self.entry(name, stub.side, stub.library);
         match field {
             Some(field) => {
-                global.fields.insert(field.clone());
+                let side = global.fields.entry(field.clone()).or_insert(stub.side);
+                if *side != stub.side {
+                    *side = Side::Shared;
+                }
                 if deprecated {
                     global.deprecated_fields.insert(field.clone());
                 }
@@ -133,8 +154,10 @@ pub fn leading_doc_lines<'a>(source: &'a str, comments: &[Comment], offset: u32)
     let mut cursor = offset;
     let end = comments.partition_point(|c| c.span.end <= offset);
     for comment in comments[..end].iter().rev() {
+        // Code in the gap ends the search before its newlines are counted, which would read the
+        // whole file between a comment at its top and a function argument far below.
         let gap = &source[comment.span.end as usize..cursor as usize];
-        if gap.bytes().filter(|b| *b == b'\n').count() > 1 || !gap.trim().is_empty() {
+        if !gap.trim().is_empty() || gap.bytes().filter(|b| *b == b'\n').count() > 1 {
             break;
         }
         if !source[..comment.span.start as usize].rsplit('\n').next().unwrap_or("").trim().is_empty() {
@@ -147,6 +170,30 @@ pub fn leading_doc_lines<'a>(source: &'a str, comments: &[Comment], offset: u32)
     }
     lines.reverse();
     lines
+}
+
+/// The `---` doc line written after the code that ends at `offset`, on the same line, with the `---`
+/// prefix removed: the `@type table` of `local data = value ---@type table`, which
+/// lua-language-server reads as the doc comment of that statement.
+pub fn trailing_doc_line<'a>(source: &'a str, comments: &[Comment], offset: u32) -> Option<&'a str> {
+    let comment = comments.get(comments.partition_point(|c| c.span.start < offset))?;
+    let gap = &source[offset as usize..comment.span.start as usize];
+    if gap.contains('\n') || !gap.trim_matches(|c: char| c.is_whitespace() || c == ';').is_empty() {
+        return None;
+    }
+    comment.span.text(source).strip_prefix("---")
+}
+
+/// Where the doc comment of a function passed to a call is read: the `---` lines right above the
+/// argument at `arg_start`, when the function starts a line of its own below them, as
+/// lua-language-server binds them, or else those above `anchor`, the call or the statement it is
+/// the value of.
+pub fn argument_doc_anchor(source: &str, comments: &[Comment], arg_start: u32, anchor: u32) -> u32 {
+    if leading_doc_lines(source, comments, arg_start).is_empty() {
+        anchor
+    } else {
+        arg_start
+    }
 }
 
 /// Runs of adjacent `---` line comments, each one annotation block. Like LuaLS, other comments
@@ -221,9 +268,12 @@ mod tests {
         }
         assert!(builtins.get("string").unwrap().library);
         assert!(!builtins.get("Citizen").unwrap().library);
-        assert!(builtins.closed_table("os").unwrap().fields.contains("nanotime"));
-        assert!(builtins.closed_table("string").unwrap().fields.contains("format"));
-        assert!(builtins.closed_table("Citizen").unwrap().fields.contains("Wait"));
+        assert!(builtins.closed_table("os").unwrap().has_field("nanotime"));
+        assert!(builtins.closed_table("string").unwrap().has_field("format"));
+        assert!(builtins.closed_table("Citizen").unwrap().has_field("Wait"));
+        let citizen = builtins.closed_table("Citizen").unwrap();
+        assert_eq!(citizen.field_side("Wait"), Some(Side::Shared));
+        assert_eq!(citizen.field_side("GetNative"), Some(Side::Client), "only the client has Citizen.GetNative");
         assert!(builtins.closed_table("math").is_none());
     }
 
@@ -236,6 +286,20 @@ mod tests {
         assert_eq!(leading_doc_lines(source, &chunk.comments, f), [" first", "@deprecated"]);
         let g = chunk.block.stmts[2].span.start;
         assert!(leading_doc_lines(source, &chunk.comments, g).is_empty());
+        let x = chunk.block.stmts[1].span.end;
+        assert_eq!(trailing_doc_line(source, &chunk.comments, x), Some(" trailing"));
+        assert_eq!(trailing_doc_line(source, &chunk.comments, chunk.block.stmts[0].span.end), None);
+    }
+
+    #[test]
+    fn trailing_doc_lines_follow_their_statement_only() {
+        let source = "local a = 1; local b = {} ---@type table\nlocal c = 2 -- note\nlocal d = {\n} ---@type table";
+        let chunk = parse(source);
+        let end = |index: usize| chunk.block.stmts[index].span.end;
+        assert_eq!(trailing_doc_line(source, &chunk.comments, end(0)), None);
+        assert_eq!(trailing_doc_line(source, &chunk.comments, end(1)), Some("@type table"));
+        assert_eq!(trailing_doc_line(source, &chunk.comments, end(2)), None);
+        assert_eq!(trailing_doc_line(source, &chunk.comments, end(3)), Some("@type table"));
     }
 
     #[test]

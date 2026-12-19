@@ -45,6 +45,8 @@ pub struct Workspace {
     pub roots: Vec<PathBuf>,
     pub library: Vec<PathBuf>,
     pub lint_config: Config,
+    /// The editor's `strict` setting, which the configuration file overrides.
+    pub strict_setting: Option<bool>,
     /// Convars assigned with `set`, `setr` or `sets` in the workspace's .cfg files.
     pub cfg_convars: Vec<SmolStr>,
     locator: ResourceLocator,
@@ -113,14 +115,19 @@ impl Workspace {
         }
     }
 
+    /// Whether `strict` is on for the file at `path`: as the configuration file sets it there, or
+    /// else as the editor does.
+    pub fn strict_for(&self, path: &Path) -> bool {
+        self.lint_config.strict_at(path).or(self.strict_setting).unwrap_or(false)
+    }
+
     pub fn scan(&mut self) -> ScanStats {
         let started = std::time::Instant::now();
         let mut stats = ScanStats::default();
         self.index.clear_workspace();
         self.locator = ResourceLocator::default();
         self.resource_roots.clear();
-        self.lint_config =
-            self.roots.first().and_then(|root| Config::discover(root).ok().flatten()).unwrap_or_default();
+        self.lint_config = self.roots.first().map(|root| Config::discover(root)).unwrap_or_default();
         let roots: Vec<(PathBuf, FileOrigin)> = self
             .roots
             .iter()
@@ -163,6 +170,7 @@ impl Workspace {
         let mut wanted: Vec<(PathBuf, SmolStr)> = Vec::new();
         for resource in &self.index.resources {
             let configured = self.lint_config.imports_for(&resource.manifest_path);
+            let configured = configured.iter().map(|(pattern, side)| (pattern.as_str(), *side));
             let listed = resource.manifest.imports().map(|s| (s.pattern.as_str(), s.side)).chain(configured).collect();
             let patterns = with_loaded_imports(listed).into_iter().map(|(pattern, _)| pattern);
             let imports = patterns.filter_map(split_import).map(|(name, _)| name);
@@ -462,7 +470,7 @@ impl Workspace {
             }
             let imports = patterns
                 .into_iter()
-                .flat_map(|(pattern, side)| self.import_files(pattern).into_iter().map(move |file| (file, side)))
+                .flat_map(|(pattern, side)| self.import_files(&pattern).into_iter().map(move |file| (file, side)))
                 .collect();
             self.index.resources[id].imports = imports;
         }
@@ -514,8 +522,8 @@ impl Workspace {
             }
         }
         for (pattern, side) in resource_imports(&entry.manifest, &entry.manifest_path, &self.lint_config) {
-            let files = self.import_files(pattern).into_iter().filter_map(|id| self.index.file(id));
-            env.add_import(pattern, side, files.map(|file| &file.index.summary));
+            let files = self.import_files(&pattern).into_iter().filter_map(|id| self.index.file(id));
+            env.add_import(&pattern, side, files.map(|file| &file.index.summary));
         }
         env.set_declarations(self.index.declarations());
         env

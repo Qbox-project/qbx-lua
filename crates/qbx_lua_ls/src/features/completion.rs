@@ -716,13 +716,18 @@ fn leaves_value_open(rest: &str) -> bool {
         || matches!(word, "then" | "do" | "and" | "or" | "end" | "else" | "elseif" | "until")
 }
 
-/// The quote that inserted strings use: the formatter's `quote_style`, or else the one that most
-/// strings of the document use, and `'` when it has none or there is no document.
+/// The quote that inserted strings use: the formatter's `quote_style` for the document, or without
+/// one for the first workspace folder, or else the one that most strings of the document use, and
+/// `'` when it has none or there is no document.
 pub fn quote_of(ws: &Workspace, doc: Option<&Document>) -> char {
-    match ws.lint_config.format.quote_style {
-        QuoteStyle::Single => return '\'',
-        QuoteStyle::Double => return '"',
-        QuoteStyle::Preserve => {}
+    let format = match doc {
+        Some(doc) => ws.lint_config.format_for(&doc.path),
+        None => ws.roots.first().and_then(|root| ws.lint_config.format_in(root)),
+    };
+    match format.map(|format| format.quote_style) {
+        Some(QuoteStyle::Single) => return '\'',
+        Some(QuoteStyle::Double) => return '"',
+        Some(QuoteStyle::Preserve) | None => {}
     }
     let Some(doc) = doc else { return '\'' };
     let (mut single, mut double) = (0, 0);
@@ -1556,9 +1561,9 @@ fn scope_items(
                 break;
             }
             count += 1;
-            let native = native.on(Some(side));
+            let native = infer.read_native(native.on(Some(side)));
             let mut out = item(native.name, CompletionItemKind::FUNCTION, 5);
-            out.detail = Some(native.signature());
+            out.detail = Some(infer.native_signature(&native));
             out.data = Some(json!({ "native": native.name, "server": side == Side::Server }));
             if native.alias_of.is_some() {
                 out.tags = Some(vec![CompletionItemTag::DEPRECATED]);
@@ -1577,7 +1582,8 @@ pub fn resolve(mut item: CompletionItem) -> CompletionItem {
     let server = item.data.as_ref().and_then(|d| d.get("server")).and_then(|s| s.as_bool()).unwrap_or(false);
     let side = server.then_some(Side::Server);
     if let Some(native) = name.as_deref().and_then(native).map(|native| native.on(side)) {
-        let mut text = lua_block(&native.signature());
+        // The detail holds the signature as the file reads it.
+        let mut text = lua_block(&item.detail.clone().unwrap_or_else(|| native.signature()));
         text.push_str(&format!("\n\n*{} native* · `{}`", native.side.label(), native.namespace));
         if let Some(docs) = native_docs(native.name) {
             text.push_str("\n\n");

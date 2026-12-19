@@ -13,20 +13,30 @@ constructors (`{ .police, .ambulance }`), `defer` blocks, and `/* ... */` commen
 
 ## Configuration files
 
-`qbx-lint` loads one configuration per invocation. Without `--config`, it searches upward from
-the first input file or directory for `qbxlint.toml` or `.qbxlint.toml`. An explicit configuration
-path can be relative or absolute. Exclusion and override patterns use the configuration directory
-as their base.
+A `qbxlint.toml` or `.qbxlint.toml` applies to the files in its folder and the folders below it.
+Each file follows every one in its own folder and the folders above it, combined as
+[Combining configuration files](#combining-configuration-files) describes, so a server's
+`qbxlint.toml` holds what its resources share and a resource's own adds to it. A file with
+`root = true` ends the search: the ones above it do not apply to its folder. The language server
+finds them the same way. Which files apply depends only on where a file is, so `qbx-lint server`
+and `qbx-lint server/resource_a` check `resource_a` with the same settings.
 
-All settings are optional. Unknown keys and rule names are errors.
+`--config` applies one file to every file instead, and no other configuration file is read. The
+path can be relative or absolute. Exclusion and override patterns use the folder of the file they
+are written in as their base.
+
+All settings are optional. Unknown keys and rule names are errors, also in a file found in a
+folder below the input path, which fails the run once it is read.
 
 ```toml
+root = false
 exclude = ["web/**", "**/vendor/**"]
 ignore_diagnostics = ['\[standalone\]/', 'third_party/']
 globals = ["SomeRuntimeGlobal"]
 ignore_unused_prefix = "_"
 strict_classes = false
 strict = false
+database = "mariadb"
 
 [rules]
 "unused-argument" = "off"
@@ -50,6 +60,7 @@ quote_style = "preserve"
 
 | Setting | Meaning |
 | --- | --- |
+| `root` | Ends the search for configuration files: those in the folders above this one do not apply. Defaults to `false`. |
 | `exclude` | Additional glob patterns for paths to skip. Skipped files are not analyzed at all, so other files do not see their globals, exports or events. |
 | `ignore_diagnostics` | Gitignore-style patterns for paths that are analyzed but never reported. |
 | `globals` | Names supplied at runtime that the linter cannot discover. |
@@ -57,6 +68,7 @@ quote_style = "preserve"
 | `ignore_unused_prefix` | Locals and arguments with this prefix are exempt from unused checks; defaults to `_`. |
 | `strict_classes` | Makes every `---@class` without `(loose)` strict, as if it said `(strict)`. Only classes declared in files whose diagnostics are reported follow it. See [Strict classes](#strict-classes). Defaults to `false`. |
 | `strict` | Makes the type rules of qbx-lua-ls report what TypeScript's strict mode does beyond lua-language-server, such as `n + 1` for a `number?`. See [Strict mode](#strict-mode). Defaults to the editor's setting, which is `false` unless it is turned on. |
+| `database` | The database server whose reserved words the `sql/` rules check queries for: `mariadb` or `mysql`. See [SQL queries](#sql-queries). Defaults to `mariadb`. |
 | `rules` | Per-rule levels: `off`, `hint`, `info`, `warning` (or `warn`), and `error`. |
 | `overrides` | Per-file globals, rule levels, `strict` and `side`, selected by the `files` patterns, and imports for the resources whose `fxmanifest.lua` the patterns match. Later matching overrides take precedence for rule levels, `strict` and sides. See [Sides of unlisted scripts](#sides-of-unlisted-scripts). |
 | `format` | Formatting options, shown with their defaults above. |
@@ -65,6 +77,41 @@ The default exclusions include `node_modules`, `.git`, and `[builders]` director
 Directory traversal also skips hidden directories. It follows directory symlinks, as FiveM does,
 except links into the folder it traverses or to a folder above it, and reads a folder that several
 links lead to once, also when one leads to a folder inside the one another leads to.
+
+### Combining configuration files
+
+The configuration files of a file apply from the outermost to the nearest, each with its own
+settings and then its matching `[[overrides]]`. So a nearer file has the last word, also over an
+override in a file above it whose patterns match:
+
+| Setting | Combined as |
+| --- | --- |
+| `exclude` | Each file's patterns skip paths in its folder and below |
+| `ignore_diagnostics` | As with nested `.gitignore` files, the nearest file with a matching pattern decides, so a `!pattern` reports a path again that a file above ignores |
+| `globals`, `imports` | Added together |
+| `rules`, `format` | Key by key, the nearest file that sets a key deciding |
+| `strict`, `strict_classes`, `database`, `ignore_unused_prefix` | The nearest file that sets it decides |
+| `overrides` | Apply after the settings of their own file, with patterns relative to its folder |
+
+With these two files, `server/resource_a` sees `Framework` and `ResourceA`, keeps
+`unused-argument` off and reports `unused-local` as an error, while the other resources only see
+`Framework`:
+
+```toml
+# server/qbxlint.toml
+globals = ["Framework"]
+
+[rules]
+"unused-argument" = "off"
+```
+
+```toml
+# server/resource_a/qbxlint.toml
+globals = ["ResourceA"]
+
+[rules]
+"unused-local" = "error"
+```
 
 ### Ignoring diagnostics
 
@@ -88,23 +135,23 @@ FiveM category folders need escaped brackets: `[standalone]` is a character clas
 one letter, while `\[standalone\]` matches the folder. Write such patterns as TOML literal strings
 in single quotes, because `\[` is not a valid escape in a double-quoted TOML string.
 
-`--rule CODE=LEVEL` changes a rule's base level for the invocation. Matching file overrides are
-applied afterward. `--min-severity hint` includes hints, which the default `info` threshold hides.
+`--rule CODE=LEVEL` gives a rule a level for the invocation, in place of the level every `[rules]`
+table gives it. Matching file overrides still apply over it. `--min-severity hint` includes hints, which the default `info` threshold hides.
 `--max-warnings 0` makes reported warnings fail a lint run.
 
 ### Fallback: LuaLS and EmmyLua settings
 
 Configure qbx-lint with `qbxlint.toml`. Projects that are already set up for LuaLS or EmmyLua get
-a fallback: when no `qbxlint.toml` or `.qbxlint.toml` exists in any parent directory, the nearest
-directory with `.luarc.json`, `.luarc.jsonc` or `.emmyrc.json` supplies the few settings that
+a fallback: for files that no `qbxlint.toml` or `.qbxlint.toml` applies to, the nearest folder
+above them with `.luarc.json`, `.luarc.jsonc` or `.emmyrc.json` supplies the few settings that
 have an equivalent here, and the CLI names the files it used on stderr. Files found together in
-that directory are merged. A `qbxlint.toml` replaces the fallback entirely, so add one as soon as
-qbx-lint needs anything beyond it. `--config` also accepts these files.
+that folder are merged. A `qbxlint.toml` replaces the fallback entirely for the files it applies
+to, so add one as soon as qbx-lint needs anything beyond it. `--config` also accepts these files.
 
 | LuaLS / EmmyLua setting | Used as |
 | --- | --- |
 | `diagnostics.globals` | `globals`, without the names qbx-lint already knows: runtime globals, natives, and globals of imports such as `@ox_lib/init.lua`, so the manifest and client/server checks still apply to them |
-| `diagnostics.disable` | `off` for `undefined-global`, `lowercase-global`, `global-in-nil-env`, `unused-local`, `unused-function`, `unused-label`, `unused-vararg`, `redefined-local`, `unreachable-code`, `empty-block`, `unbalanced-assignments`, `duplicate-index`, `duplicate-set-field`, `count-down-loop`, `missing-parameter`, `redundant-parameter`, `undefined-doc-name`, `undefined-doc-param`, `duplicate-doc-alias`, `duplicate-doc-field`, `missing-global-doc`, `missing-local-export-doc`, `incomplete-signature-doc`, `missing-fields`, `assign-type-mismatch`, `invisible`, `param-type-mismatch`, `return-type-mismatch`, `missing-return`, `redundant-return-value`, `discard-returns`, `cast-type-mismatch`, `cast-local-type`, `no-unknown`, `need-check-nil`, `inject-field`, `newline-call`, `newfield-call`, `ambiguity-1`, `trailing-space`, `redundant-return`, `duplicate-doc-param`, `doc-field-no-class`, `unknown-operator`, `unknown-cast-variable`, `unknown-diag-code`, `close-non-object` and `circle-doc-class`; EmmyLua's `unused` covers the `unused-*` rules |
+| `diagnostics.disable` | `off` for `undefined-global`, `lowercase-global`, `global-in-nil-env`, `unused-local`, `unused-function`, `unused-label`, `unused-vararg`, `redefined-local`, `unreachable-code`, `empty-block`, `unbalanced-assignments`, `duplicate-index`, `duplicate-set-field`, `count-down-loop`, `missing-parameter`, `redundant-parameter`, `undefined-doc-name`, `undefined-doc-param`, `duplicate-doc-alias`, `duplicate-doc-field`, `missing-global-doc`, `missing-local-export-doc`, `incomplete-signature-doc`, `missing-fields`, `assign-type-mismatch`, `invisible`, `param-type-mismatch`, `return-type-mismatch`, `missing-return`, `redundant-return-value`, `discard-returns`, `cast-type-mismatch`, `cast-local-type`, `no-unknown`, `need-check-nil`, `inject-field`, `newline-call`, `newfield-call`, `ambiguity-1`, `trailing-space`, `redundant-return`, `duplicate-doc-param`, `doc-field-no-class`, `unknown-operator`, `unknown-cast-variable`, `unknown-diag-code`, `close-non-object` and `circle-doc-class`; `undefined-global` also covers `fivem/import-not-declared`, and EmmyLua's `unused` covers the `unused-*` rules |
 | `diagnostics.severity` | Levels for the same codes (`Error`, `Warning`, `Information`, `Hint`, with or without a trailing `!`) |
 | `diagnostics.neededFileStatus` | For the same codes, `Any` or `Opened` turns a rule that is off by default, such as `no-unknown` or `missing-global-doc`, on as a warning, unless `diagnostics.severity` gives its level. `None` turns a rule off, whatever its severity. With or without a trailing `!` |
 | `workspace.ignoreDir` | Exclusions. LuaLS entries are gitignore-style patterns; `.emmyrc.json` entries are directories from the root |
@@ -148,6 +195,10 @@ it, as in `---@diagnostic disable-next-line: unused-local (set later)`, are a no
 ---@diagnostic disable-next-line: undefined-global
 print(fromSomewhereElse)
 ```
+
+A code also suppresses the rules that report a narrower case of its finding: `undefined-global`
+covers `fivem/import-not-declared`, which reports an undefined global that a library the manifest
+does not load provides, where lua-language-server reports `undefined-global`.
 
 `-- luacheck: ignore` is recognized as a broad suppression: on its own line it disables subsequent
 findings; after code it suppresses that line. Luacheck's numeric codes and name filters are not
@@ -260,22 +311,27 @@ FiveM only loads the `io` and `os` libraries on the server, so ox_lib tests for 
 reported. `io` and `os`, natives and the other runtime globals of one side, such as
 `TriggerClientEvent`, and the globals that the resource only defines in scripts of one side, such
 as a function of `client/utils.lua`, are reported in scripts or guarded code of the other side, and
-in code of a shared script that runs while it loads: outside functions, or in a thread that
-`CreateThread` or `SetTimeout` starts then. A function of a shared script is left to the side that
+in code of a shared script that runs while it loads: outside functions, in a thread that
+`CreateThread` or `SetTimeout` starts then, or in a function that runs right away then, as one
+given to `pcall` or `Citizen.CreateThreadNow` does. A function of a shared script is left to the side that
 calls it, as the callbacks of a shared config usually only run on the client. With
 [`strict`](#strict-mode), as TypeScript knows no sides, they are reported anywhere in a shared
 script that no guard keeps on their side. In client scripts, `os` and `io` are not completed and have no hover. Their functions are FiveM's:
 there is no `os.exit`, `io.input`, `io.output` or `io.read`, and CfxLua adds `os.createdir`,
 `io.readdir` and timers such as `os.nanotime`.
 
-Where a global is defined in more than one place, it takes the type of one definition. One that is
-or may be a class comes first, as lua-language-server lets a declared type win, then one that sets a
-global table. Among those, the nearest wins: in the same file, then in another file of the same
-resource, then in another resource, then in a definition file. At the same distance, a class
-declared with `---@type` comes before a value that may be of it, as `Config = Config or {}` is, and
-the nearest folder before the others. Definitions that assign `nil` or a value of unknown type only
-count when there is no other, or in the file that makes them. Hover names that definition, and go
-to definition lists the nearest first.
+Where a global is defined in more than one place, it takes the type of one definition. One that a
+`---@type` or `---@class` line above it types comes first, as lua-language-server lets a declared
+type win: after `---@type string?` above `TabletId = nil`, `TabletId` is a `string?` that the guards
+around a read narrow, whatever other definitions assign, such as `TabletId = data.id` in a handler.
+Then one that is or may be a class, then one that sets a global table. Among those, the nearest
+wins: in the same file, then in another file of the same resource, then in another resource, then
+in a definition file. At the same distance, a class declared with `---@type` comes before a value
+that may be of it, as `Config = Config or {}` is, and the nearest folder before the others.
+Definitions that assign `nil` or a value of unknown type only count when there is no other, or in
+the file that makes them. Hover names that definition, and go to definition lists the nearest
+first. The type rules, such as `param-type-mismatch`, take the type that the `---@type` and
+`---@class` lines declare only when they agree.
 
 Where client and server scripts define a global function differently, as two `GetJob`s, a call
 from code that runs on both sides takes the nearest definition of each side, and neither when they
@@ -345,8 +401,15 @@ With `strict`:
 - A loop over a table whose type declares its values, a class, an array, a map or a tuple, as
   `pairs(Config.Blips)` is for a `Config` typed with `---@type`, gives its variables those types, as
   TypeScript does, for the checks that only count declared types. A table that a constructor builds
-  and code fills, as `local seen = {}`, declares nothing. A global that one of its definitions
-  declares as a class has that type for them too, as `Config` has beside `Config = Config or {}`.
+  and code fills, as `local seen = {}`, declares nothing. A global that the value of one of its
+  definitions gives a class has that type for them too; one that a `---@type` or `---@class`
+  declares has it without `strict` as well, as `Config` has beside `Config = Config or {}`.
+- Comparing a field with a literal, as `tab.type == "reports"`, leaves every type of a union whose
+  field may hold the literal, as TypeScript narrows, not only those that declare the field with it.
+  A `BaseTab|ReportsTab` whose `BaseTab` declares `type` with an alias that lists `"reports"` stays
+  whole. See [Type guards](../crates/qbx_lua_ls/README.md#type-guards).
+- A `(partial)` class is no value of its parents unless it declares the fields they require itself,
+  as `Partial<Parent>` is no `Parent` in TypeScript. See [Partial classes](#partial-classes).
 - `fivem/native-wrong-side` reports the names of one side anywhere in a shared script that no guard
   keeps on that side, not only in the code that runs while it loads. See
   [Globals and client/server context](#globals-and-clientserver-context).
@@ -357,12 +420,36 @@ With `strict`:
 - `param-type-mismatch` counts the `nil` and `false` of a value read from a field or a key, as
   `self.handle` for a `handle? number`, which lua-language-server leaves out because it does not
   narrow fields, and so do `assign-type-mismatch` and `return-type-mismatch`. A native takes no
-  number or boolean for a string parameter, also one written out or a player's server id, and
-  numbers and booleans no longer pass for each other. See [Function arguments](#function-arguments).
+  number or boolean for a string parameter, also one written out or a player's server id, numbers
+  and booleans no longer pass for each other, and a vector is not spread over number parameters,
+  as the fxv2 natives do not spread it, so `SetEntityCoords(ped, coords)` has to pass
+  `coords.x, coords.y, coords.z`. See [Function arguments](#function-arguments).
+- A native documented as `boolean` returns what the runtime gives scripts, in hovers too. The
+  generated Lua wrappers of natives give `1` or `false` for a `BOOL` result, so
+  `IsPedInAnyVehicle(ped)` is a `1|false`, which a `boolean` parameter does not take and
+  `== true` never equals, and the integer `0` or `1` for the `BOOL` of a pointer the native fills,
+  so the `hit` of `local _, hit = GetShapeTestResult(handle)` is a `0|1`. A resource whose
+  `fxmanifest.lua` has a `use_experimental_fxv2_oal` entry, whatever its value, calls FiveM's
+  fxv2 natives instead, which give `true` or `false` for both: there they are `boolean`, and
+  `== 1` never equals them. Without `strict`, they are `boolean`, as in lua-language-server,
+  and compare with `1` as well. See [Impossible comparisons](#impossible-comparisons).
+- `missing-parameter` and `param-type-mismatch` take every parameter of a native as required, in
+  hovers too, except the pointer that the Lua wrapper takes as an initial value, so
+  `GetEntityCoords(ped)` has to pass its `alive` as well, and a vector counts as one argument.
+  Without `strict`, a call may leave out the trailing booleans after the first parameter. See
+  [Function arguments](#function-arguments).
 - `assign-type-mismatch` reports `field = nil` for a field whose type does not allow `nil`. See
-  [Return values](#return-values).
+  [Return values](#return-values). A value stored through a union of classes has to fit the field
+  of each of them, not only of one. See [Strict classes](#strict-classes). A global that the
+  `---@type` of one of its definitions declares has to be given values of that type everywhere, as
+  TypeScript checks a declared variable, so `TabletId = 5` is reported for a `string?`, where
+  lua-language-server narrows the global to what it is given.
 - `unreachable-code` reports the code after a call of `error` or `os.exit` of its own, as
   TypeScript reports the code after a `throw`.
+- `param-type-mismatch`, `assign-type-mismatch` and `return-type-mismatch` also compare the classes
+  of generic classes, as `promise` for a `TypedPromise<string>`, and of values that come through
+  `exports`, as `exports.qbx_core:GetPlayerData()` for a local typed with a class of your own.
+  lua-language-server compares neither, as it does not see exports.
 - `cast-local-type` reports clearing a local declared with a table, as `cache = nil` after
   `local cache = {}`, the `nil` or `false` of a field, as in `total = counter.count`, and a `nil`
   that no annotation declares, such as one a function without `@return` gives. It
@@ -380,6 +467,10 @@ With `strict`:
   is read. A local without an annotation that is given a value of unknown type keeps the type it is
   declared with, so `Player.PlayerData` after `local Player = ''` and `Player = GetPlayer()` reads
   a `string`. See [Injected fields](#injected-fields) and [Undefined fields](#undefined-fields).
+- Hover, signature help, completion and inlay hints show the types that these checks read, as the
+  `Call?` of a local that a guard no longer covers after a `Wait`, or the `ReportsTab|AnyTab` that
+  a comparison of a field leaves. Go to definition and references find code as they do without
+  `strict`.
 
 ## Function arguments
 
@@ -418,8 +509,8 @@ functions are kept as they are.
 An `---@extend` line adds a signature to a function from another file, as
 [the language server's annotations](../crates/qbx_lua_ls/README.md#signatures-from-several-places)
 describe. Both rules count it beside the definitions of a global function or a field of a global
-table, for calls on the side of its file and of its `(server)` or `(client)` attribute. It adds
-nothing to a name the resource does not define, such as a native, which keeps the checks it has.
+table, for calls on the side of its file and of its `(server)` or `(client)` attribute. A name
+that nothing defines gets no signature from it, but a native takes it beside its own.
 
 Calls are checked when the function is:
 
@@ -428,7 +519,9 @@ Calls are checked when the function is:
   assignment types, also through an `@alias` or with `?`, whatever value it is given;
 - a global function defined by a script on the caller's side, or by one of its imports;
 - a field of a global table, or of a local table in the same file, that a `function Utils.round(x)`
-  or `function Utils:round(x)` statement or an assignment defines.
+  or `function Utils:round(x)` statement or an assignment defines;
+- a runtime function or a native that the resource does not define, as `string.rep` or
+  `GetEntityCoords`.
 
 A method defined with `:` and called with `.` needs `self` as its first argument. When a name has
 several definitions, for example a client and a server `Notify`, a call is compared with those its
@@ -439,9 +532,27 @@ number of arguments, so `missing-parameter` skips them, and qbx-lint skips those
 another call too. qbx-lua-ls counts the values such a call returns when each signature its function
 may use returns the same number of them and none ends with `...T`, so `setVolume(tonumber(x))`
 passes one argument, while a call of a function that returns a different number of values in an
-`@overload` may pass any number. Neither rule checks
-natives, runtime functions, exports, or methods of objects returned by calls, such as
-`GetPlayer(source):setJob(job)`.
+`@overload` may pass any number. `table.unpack` returns the parts of a vector, each a `number`,
+which the runtime gives whatever `i` and `j` are, and the items of a tuple such as
+`[number, string]` from `i` through `j` when each is left out or written as an integer, so
+`SetEntityCoords(ped, table.unpack(coords))` passes four arguments for a `vector3`, with
+[`strict`](#strict-mode) and the fxv2 natives too. Neither rule checks exports, or methods of
+objects returned by calls, such as `GetPlayer(source):setJob(job)`.
+
+A native takes the parameters of its Lua wrapper, as the native that the call's side runs declares
+them: on the server, `GetEntityCoords` takes an entity alone. A call may leave out the trailing
+parameters that the native's signature marks with `?`, which the wrapper passes on as `nil` and the
+native reads as 0 or `false`: the pointer that the wrapper takes as an initial value, as the
+`entity` of `GetEntityPlayerIsFreeAimingAt`, and the booleans after the first parameter, as the
+`alive` of `GetEntityCoords` or the `restricted` of `RegisterCommand`. The first parameter is
+always needed, so `SetNuiFocusKeepInput()` is reported, and so is every parameter before one that
+is no boolean, as the `rotationOrder` of `GetEntityRotation`. With [`strict`](#strict-mode), only
+the pointer may be left out. Hover and signature help show the marks. A vector fills a parameter
+for each of its parts where the runtime spreads it, as `param-type-mismatch` checks it, and a call
+with an argument of no known type for a number parameter, which may be a vector, is only reported
+when it would leave a parameter out even as a vector of four parts. qbx-lint, which reads no
+types, counts the vectors that `vector3(...)` and the like or a native such as `GetEntityCoords`
+return. With `strict`, and for the fxv2 natives, each argument counts as one.
 
 qbx-lua-ls also checks the payload of calls to `---@callback await` and `trigger` wrappers. The
 values passed in the wrapper's `...` go to the handler registered under the name the call passes,
@@ -456,6 +567,21 @@ RegisterServerCallback('add', function(source, num1, num2) ... end)
 
 -- Callback 'add' is called with 0 arguments, but needs 2; 'num1' (number) will be nil
 AwaitServerCallback('add')
+```
+
+The parameters a `register` wrapper's handler type names before its `...` are passed by the wrapper,
+so they are not counted either:
+
+```lua
+---@callback register
+---@param event string
+---@param handler fun(source: number, phoneNumber: string, ...): ...
+function BaseCallback(event, handler) ... end
+
+---@param name string
+BaseCallback('setName', function(source, phoneNumber, name) ... end)
+
+AwaitServerCallback('setName', 'Bob') -- passes `name`
 ```
 
 When several handlers are registered under the name, the one that needs the fewest values decides,
@@ -523,19 +649,66 @@ Natives are checked as the runtime passes their arguments on:
   number. Other numbers and booleans are reported: `ReleaseNamedRendertarget(GetHashKey(name))`
   passes a hash, not the name.
 - With [`strict`](#strict-mode), as TypeScript reads the declared types, numbers and booleans no
-  longer pass for each other, and a string parameter takes no number or boolean at all, while `nil`,
-  hashed strings and vectors still pass, and so does a number for the server id of a player, which
-  only the native data calls a string.
+  longer pass for each other, a string parameter takes no number or boolean at all, and a vector is
+  not spread, as the last item tells, while `nil` and hashed strings still pass, and so does a
+  number for the server id of a player, which only the native data calls a string.
 - A hash parameter takes a string, which the wrappers hash.
-- A vector fills a number parameter for each of its parts, as in `SetEntityCoords(ped, coords, ...)`.
-  The values after a value of unknown type that may be a vector are not checked when the call
-  passes fewer values than the native takes, since they may go to later parameters.
+- A vector given for a number parameter fills one for each of its parts, as in
+  `SetEntityCoords(ped, coords, ...)`, as the runtime spreads it. Each part has to go to a number
+  parameter, so a `vector4` for the `x, y, z` of `SetEntityCoords` is reported, as its `w` reaches
+  the `alive` flag, and so is one whose `x`, `y` and `z` do not all find a parameter, as in
+  `SetEntityHeading(ped, coords)`, while a part past the last parameter goes where the native reads
+  nothing, as the heading of a `vector4` given to `AddBlipForCoord` does. The Lua wrapper
+  of a native binds the arguments by position before the runtime spreads the vector, so a spread
+  is also reported where it moves what the wrapper passes after it: a pointer the wrapper fills,
+  as the `groundZ` of `GetGroundZFor_3dCoord(coords, false)`, which gets the `false`, or an
+  argument that the parameter it is bound to converts otherwise than the one it reaches, as a
+  model name that reaches `modelHash` unhashed. The values after a value of unknown type that may
+  be a vector are not checked when the call passes fewer values than the native takes, since they
+  may go to later parameters.
+- A resource whose `fxmanifest.lua` has a `use_experimental_fxv2_oal` entry, whatever its value,
+  calls FiveM's fxv2 natives, which take each argument as its parameter and spread no vector, so
+  there a vector for a number parameter is reported, and the arguments after it, which go to other
+  parameters than the call means, are not checked. A vector for a number parameter reads as `0`
+  there, so `SetEntityCoords(ped, coords)` moves the ped to 0, 0, 0. With
+  [`strict`](#strict-mode), the arguments of natives are read as the fxv2 natives take them, in
+  every resource: a vector for a number parameter is reported, so that its parts are passed.
 
 The values a native writes through its pointers are returned after its result, as FiveM's Lua
 wrappers return them: `local _, size = GetGroupSize(group)`. The wrappers take a pointer as an
 argument only when it is the native's one pointer and comes last, as an optional initial value,
 like the `entity` of `GetEntityPlayerIsFreeAimingAt(player, entity)`. Natives that release a handle,
 such as `DeleteEntity`, still need theirs.
+
+`Citizen.InvokeNative`, and the client's `Citizen.InvokeNative2`, call the native whose hash they
+are given, written as a number or a string, as `0x49733E92263139D1`, and pass each argument after
+it as it is. Such a call takes the parameters of that native in the order the game declares them,
+which hover and signature help show on the hash:
+
+- Each pointer, including those the Lua wrapper fills, takes a `Citizen.PointerValue*` marker of
+  its type, such as `Citizen.PointerValueFloat()` for the `groundZ` of `GetGroundZFor_3dCoord`, a
+  null pointer, or a string or table, which passes a pointer to its data, as a struct buffer does.
+  Pointer markers after a last parameter that is a pointer fill the struct it points to, one for
+  each field, as for `GetPedHeadBlendData`. No other parameter takes a marker. `Citizen.ResultAs*`
+  and `Citizen.ReturnResultAnyway()` fill no parameter.
+- A hash parameter takes no string, which nothing hashes, and a string parameter no number or
+  boolean, which nothing turns into text. A vector fills a number parameter for each of its parts.
+- `missing-parameter` reports a call that leaves out what the Lua wrapper may not leave out, or a
+  pointer, as FiveM passes 0 for each value left out. `redundant-parameter` reports values past
+  the last parameter.
+- The call returns the result of the native as an integer, or `false` for 0, unless a
+  `Citizen.ResultAs*` marker asks for another type, and then the value of each pointer, without the
+  result unless such a marker or `Citizen.ReturnResultAnyway()` asks for it.
+
+A call with a hash that no native has, such as one of RedM, is not checked.
+
+Some game natives take more parameters than FiveM declares, which its Lua wrapper does not pass,
+as the `p1` of `SetVehicleOnGroundProperly`. Their names and types come from
+[NativeDB](https://github.com/alloc8or/gta5-nativedb-data). A call of `Citizen.InvokeNative` may
+pass them, or leave them out, and hover on the native names them. A call of the Lua function that
+passes them gets a `redundant-parameter` finding that says so, and the editor offers to call the
+native through `Citizen.InvokeNative`, with the result marker that the Lua function passes, when
+the function converts none of its arguments.
 
 The functions natives call back take the parameters their documentation gives: the handler of
 `RegisterCommand` takes `source: integer, args: string[], rawCommand: string`, and those of
@@ -566,6 +739,37 @@ reported. Only clear cases count, and the rest is left alone:
   as classes.
 - Calls through globals in an opaque resource, such as an escrowed one; see
   [Escrowed, obfuscated and mixed-language resources](#escrowed-obfuscated-and-mixed-language-resources).
+
+## Partial classes
+
+`---@class (partial) Name : Parent` declares a class that is `Parent` with fields left out, as
+`Partial<Parent>` does in TypeScript. As in LuaLS, `missing-fields` only asks a table of it for the
+fields it declares itself. Unlike LuaLS, it also takes a value of `Parent` or a subclass of it, as a
+complete value has every field a partial one may leave out, unless that value lacks a field the
+partial class requires, or holds a type the partial class does not take for one:
+
+```lua
+---@class Appearance
+---@field hair number
+---@field model number
+
+---@class (partial) PartialAppearance : Appearance
+
+---@class (partial) NamedAppearance : Appearance
+---@field name string
+
+---@type Appearance
+local appearance = { hair = 1, model = 2 }
+
+---@type PartialAppearance
+local partial = appearance
+
+---@type NamedAppearance
+local named = appearance -- assign-type-mismatch: `name` is missing
+```
+
+With [`strict`](#strict-mode), as in TypeScript, a value of the partial class is no value of `Parent`
+either, unless it declares the fields `Parent` requires itself.
 
 ## Strict classes
 
@@ -633,6 +837,11 @@ is neither reported nor checked against their types.
 Index types also decide what a field without its own `@field` holds, for every class and not only
 strict ones: with `---@field [string] number`, `abc.other` is a `number`, and `{ other = true }` and
 `abc.other = true` are an `assign-type-mismatch`.
+
+A value stored through a union of classes, as `grade.name = value` for a `JobGrade|GangGrade`, is
+checked against the field each of them declares. As lua-language-server reads the field, the value
+has to fit one of them; with [`strict`](#strict-mode), as TypeScript writes to a union, each of
+them.
 
 A generic class gives its fields the type arguments a value is declared with. With
 `---@class List<T>` and `---@field first T`, `first` of a `---@type List<string>` local is a
@@ -914,7 +1123,9 @@ an escrowed one, are not checked; see
 ## Typed variables
 
 `assign-type-mismatch` also covers variables whose type is declared. A `local` or an assignment
-with a `---@type` above it has to store values of that type. A later assignment to a local
+with a `---@type` above it has to store values of that type. As in lua-language-server, a doc
+comment after the last statement of a line belongs to that statement too, so
+`local mail = data ---@type table` types `mail` as the line above would. A later assignment to a local
 declared with `---@type`, or to a parameter documented with `@param`, has to store them too, and
 as lua-language-server reports it as [`cast-local-type`](#local-types), so does qbx-lua-ls, and
 the suppressions written for lua-language-server silence it:
@@ -943,7 +1154,8 @@ name's alone, as lua-language-server binds it, so `---@type boolean` above
 `local onScreen, x, y = GetScreenCoordFromWorldCoord(...)` types only `onScreen`. Names without a
 type of their own, and other locals whose type is inferred from what they hold, have the type of
 the value they are declared with, which [`cast-local-type`](#local-types) checks. Globals in
-assignments that have no `---@type` above them take any value.
+assignments that have no `---@type` above them take any value, unless
+[`strict`](#strict-mode) is on and the `---@type` of another definition declares the global.
 
 The value stored is what the code is known to give. A global's `nil` tells nothing: one declared as
 `CurrentZone = nil` and set to a name by an event handler holds whatever the handler gives it, so
@@ -1121,7 +1333,9 @@ Only clear cases count, and the rest is left alone:
   `name = untyped(name)` does, unless a `---@cast name T` types it. `---@cast name +T` does not: it
   adds `T` to a type that is still not known, as it does for a local with no declared type.
 - Natives documented as `boolean` compared with a number. Scripts can get `1` instead of `true`
-  from them, so `IsPedInAnyVehicle(ped) == 1` is valid.
+  from them, so `IsPedInAnyVehicle(ped) == 1` is valid. With [`strict`](#strict-mode), such a
+  native returns what the runtime of its resource gives, so `== true` is reported where it gives
+  `1|false` or `0|1`, and `== 1` where the fxv2 natives give a `boolean`.
 
 ## Unknown types
 
@@ -1150,7 +1364,9 @@ values, as `{ [unknown]: unknown }` does. Without one, a parameter that
 only takes `any` from the `...` of the `fun(...)` its function is passed as, like the handler of
 `RegisterNetEvent`, counts as untyped, and so does the `data` of a `RegisterNUICallback` handler,
 which only the resource's own UI decides. Its `---@param` goes above the statement that makes the
-call, whether that is the call alone or `handlers[name] = RegisterNetEvent(name, function(id) end)`.
+call, whether that is the call alone or `handlers[name] = RegisterNetEvent(name, function(id) end)`,
+or right above the function when the function starts a line of its own inside the call, as
+lua-language-server reads it.
 A function written in a table takes the `---@param` lines above its field, and the parameter
 types of the field's `fun(...)` when the table has a declared type: the `---@type` above its
 `local`, the type of the parameter it is passed for, or `metatable` for the second argument of
@@ -1360,6 +1576,40 @@ defined with `:`, or `exports.mydb:scalar` for an export. Local functions are no
 lua-language-server does not know the type; a definition file with `---@alias sql string`
 declares it there.
 
+### Reserved words
+
+`sql/unquoted-reserved-word` reports a name in a query, such as a column, a table or an alias, that
+the database reserves and that has no backticks: `SELECT key FROM items` fails, while
+``SELECT `key` FROM items`` runs. Its fix adds the backticks. `sql/reserved-in-other-database`,
+which is off unless it is turned on, also reports the words that only the other of MariaDB and
+MySQL reserves, such as `rank` for MariaDB, so that a query runs on both. Keywords that neither
+reserves, such as `name` or `status`, need no backticks. A word after a `.`, as `from` of `n.from`,
+is a name to the databases and needs none either.
+
+The database is MariaDB, which oxmysql recommends, with the reserved words it lists for its latest
+releases; a message names the release that started to reserve a word, as `offset` in MariaDB 10.6.
+Servers that run MySQL set `database = "mysql"` to check the reserved words of MySQL 8.4 instead.
+
+The rules read the strings written out where a query goes:
+
+```lua
+MySQL.query.await('SELECT `key` FROM items WHERE id = ?', { id })
+exports.oxmysql:execute('SELECT `key` FROM items')
+MySQL.transaction.await({ 'DELETE FROM items WHERE `key` = ?', { query = '...', values = { 1 } } })
+
+---@language sql
+local query = [[SELECT `key` FROM items]]
+
+DB.fetch('SELECT `key` FROM items')
+```
+
+These are the first argument of a function of `MySQL`, `exports.oxmysql`, `exports.ghmattimysql`
+or `exports['mysql-async']`, each query of a transaction, a string that starts on the line below a
+`---@language sql` comment of its own, as editors highlight it, and in qbx-lua-ls, also with local
+functions, the first argument of a function whose first parameter takes `sql`. A query built at
+runtime, with `..` or `:format()`, is not read, and neither is one the parser does not understand,
+such as a statement only one of the databases has.
+
 ## Events, exports, and locales
 
 The CLI first collects event registrations and exports from the resources being analyzed, then
@@ -1388,7 +1638,9 @@ when the annotation is there; a plain `exports.Name = fn` registers an export of
 and a table a test assigns to `exports.phone` declares nothing. `exports.phone` and
 `exports['phone']` then offer the members of the declared type first and the exports the resource
 registers after them, the declared one winning when both name a member, also for resources the
-workspace lacks. Completion of `exports['` and of resource names, as in `GetResourceState('`,
+workspace lacks. As for a global table, `---@class` makes the exports the table of the class, so a
+value of type `qbx_core` has `GetCid` too, on the side of the file that sets it; `---@type` only
+types the exports. Completion of `exports['` and of resource names, as in `GetResourceState('`,
 lists those resources too. `fivem/unknown-export` only knows the exports resources register.
 
 Locale checks compare static `locale('key')` calls with `locales/en.json`, falling back to the first
@@ -1470,7 +1722,9 @@ with comments the printer cannot place are retained verbatim. Syntax errors also
 whose findings `--min-severity` leaves out, such as the removal of the whitespace `trailing-space`
 reports at the end of lines. The candidate output must parse before it is written. A source file
 that changed after analysis is not overwritten. Hash literal replacements are offered in value
-positions; a standalone `GetHashKey('adder')` call cannot become a bare hash statement.
+positions; a standalone `GetHashKey('adder')` call cannot become a bare hash statement. A fix that
+changes what the code does, such as calling a native through `Citizen.InvokeNative`, is only
+offered in the editor.
 
 Editing commands can process several files before encountering an error; they are not a
 transaction over the entire input. Review the resulting diff.

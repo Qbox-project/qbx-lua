@@ -143,6 +143,10 @@ pub struct Symbol {
     /// Source text of a short literal value, shown in hovers as `name: type = value`.
     pub literal: Option<SmolStr>,
     pub range: Range,
+    /// Whether a `---@type` or `---@class` above the assignment that defines it gives its type,
+    /// rather than the value it is given, as the type rules read a global. Function declarations,
+    /// exports and the fields of classes leave it unset; see `Member::typed` for members.
+    pub typed: bool,
 }
 
 impl Symbol {
@@ -329,6 +333,9 @@ pub struct EventDef {
     /// The manifest side narrowed by the guard around this registration or trigger.
     pub side: Option<Side>,
     pub handler: Option<Arc<FunType>>,
+    /// How many leading parameters of `handler` the `@callback` wrapper that registered it supplies
+    /// itself, so that a call's payload starts after them.
+    pub supplied: usize,
     /// How many arguments the function a native registration passes takes and needs, with the
     /// parameters that the doc comment above the registration marks optional, as the linter reads it.
     pub arity: Option<Arity>,
@@ -509,6 +516,14 @@ pub struct ResourceEntry {
     pub escrowed: bool,
 }
 
+impl ResourceEntry {
+    /// Whether the scripts of the resource call FiveM's fxv2 natives; see
+    /// `Manifest::uses_fxv2_natives`.
+    pub fn uses_fxv2_natives(&self) -> bool {
+        self.manifest.uses_fxv2_natives(&self.manifest_path)
+    }
+}
+
 type Slot = (FileId, u32);
 
 /// How far a declaration is from the code that reads it, as `Index::distance` measures it.
@@ -531,6 +546,8 @@ pub struct Index {
     member_extensions: FxHashMap<SmolStr, Vec<Slot>>,
     /// The `members` on `exports` that declare the type of a resource's exports, by resource name.
     export_types: FxHashMap<SmolStr, Vec<Slot>>,
+    /// Those of `export_types` that a `---@class` annotation makes the table of a class, by class.
+    export_classes: FxHashMap<SmolStr, Vec<Slot>>,
     /// The other resources that run a file at runtime through one of their imports, for each such
     /// file that its own manifest does not list as a script.
     pub loaders: FxHashMap<FileId, Vec<ResourceId>>,
@@ -631,6 +648,14 @@ fn folders(path: &Path) -> impl Iterator<Item = &[u8]> {
 
 /// Adds `slot` to the slots of `key` in file order, where a scan puts them, so that what lookups find
 /// first does not depend on which files were indexed again since.
+/// The class whose table `symbol` is, as a `---@class` annotation above it makes it.
+fn class_table_of(symbol: &Symbol) -> Option<&SmolStr> {
+    match &symbol.ty {
+        Type::Named(class, _) if symbol.is_class_table() => Some(&class.text),
+        _ => None,
+    }
+}
+
 fn insert_slot(map: &mut FxHashMap<SmolStr, Vec<Slot>>, key: &SmolStr, slot: Slot) {
     let slots = map.entry(key.clone()).or_default();
     let at = slots.partition_point(|existing| *existing < slot);
@@ -738,6 +763,9 @@ impl Index {
         for (i, member) in entry.index.members.iter().enumerate() {
             if member.owner == "exports" && entry.declares_export_type(i as u32) {
                 insert_slot(&mut self.export_types, &member.symbol.name, (id, i as u32));
+                if let Some(class) = class_table_of(&member.symbol) {
+                    insert_slot(&mut self.export_classes, class, (id, i as u32));
+                }
             }
         }
         if let Some(resource) = entry.resource.and_then(|r| self.resources.get_mut(r as usize)) {
@@ -765,7 +793,8 @@ impl Index {
         remove_file_slots(&mut self.member_extensions, members.iter().filter_map(|e| e.owner.as_ref()), id);
         remove_file_slots(&mut self.global_extensions, globals.iter().map(|e| &e.name), id);
         let exports = old.index.members.iter().filter(|m| m.owner == "exports");
-        remove_file_slots(&mut self.export_types, exports.map(|m| &m.symbol.name), id);
+        remove_file_slots(&mut self.export_types, exports.clone().map(|m| &m.symbol.name), id);
+        remove_file_slots(&mut self.export_classes, exports.filter_map(|m| class_table_of(&m.symbol)), id);
         Some(old)
     }
 
@@ -835,9 +864,9 @@ impl Index {
     fn differences<'a>(&self, before: Option<&'a FileEntry>, after: Option<&'a FileEntry>, out: &mut FxHashSet<Read>) {
         let globals = |entry: Option<&'a FileEntry>| {
             let globals = entry.into_iter().flat_map(|entry| &entry.index.globals);
-            globals.map(|symbol| (Read::Global(symbol.name.clone()), &symbol.ty))
+            globals.map(|symbol| (Read::Global(symbol.name.clone()), (&symbol.ty, symbol.typed)))
         };
-        changed_groups(out, globals(before), globals(after), |a, b| a == b && a.same_origins(b));
+        changed_groups(out, globals(before), globals(after), |a, b| a == b && a.0.same_origins(b.0));
         let members = |entry: Option<&'a FileEntry>| {
             entry.into_iter().flat_map(|entry| &entry.index.members).map(|member| {
                 let Member { owner, symbol, injected, visibility, typed, side } = member;
@@ -1353,6 +1382,21 @@ impl Index {
         self.export_type_slots(slots.filter(describes), from)
     }
 
+    /// The resources whose exports are the table of the class `class` for code in `from`, as
+    /// `---@class qbx_core` above `exports.qbx_core = {}` makes them, so that what the files that
+    /// describe them set on them is a member of the class too.
+    pub fn export_tables_of(&self, class: &str, from: FileId) -> Vec<SmolStr> {
+        let slots = self.export_classes.get(class).into_iter().flatten();
+        let mut resources: Vec<SmolStr> =
+            self.export_type_slots(slots, from).into_iter().map(|(_, symbol)| symbol.name.clone()).collect();
+        resources.sort_unstable();
+        resources.dedup();
+        for resource in &resources {
+            self.note(|| Read::Members(SmolStr::new("exports"), Some(resource.clone())));
+        }
+        resources
+    }
+
     fn export_type_slots<'a>(
         &'a self,
         slots: impl Iterator<Item = &'a Slot>,
@@ -1460,6 +1504,7 @@ mod tests {
                 deprecated: false,
                 literal: None,
                 range: Range::default(),
+                typed: false,
             };
             FileEntry {
                 path: PathBuf::from("mid.lua"),
