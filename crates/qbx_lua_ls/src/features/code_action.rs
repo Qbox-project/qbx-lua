@@ -2,29 +2,30 @@ use std::collections::HashMap;
 
 use lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, Diagnostic, NumberOrString, Position, Range, TextEdit,
-    WorkspaceEdit,
 };
 
-use super::diagnostics::{FixData, SOURCE};
+use super::diagnostics::{ActionData, SOURCE};
 use crate::document::Document;
+use crate::server::Documents;
 
-fn edit_for(doc: &Document, edits: Vec<TextEdit>) -> WorkspaceEdit {
-    WorkspaceEdit { changes: Some(HashMap::from([(doc.uri.clone(), edits)])), ..WorkspaceEdit::default() }
-}
-
-pub fn code_actions(doc: &Document, diagnostics: &[Diagnostic]) -> Vec<CodeActionOrCommand> {
+pub fn code_actions(docs: &Documents, doc: &Document, diagnostics: &[Diagnostic]) -> Vec<CodeActionOrCommand> {
+    let edit_for = |edits| docs.edit(HashMap::from([(doc.uri.clone(), edits)]));
     let mut actions = Vec::new();
     let ours = diagnostics.iter().filter(|d| d.source.as_deref() == Some(SOURCE));
     for diagnostic in ours {
         let Some(NumberOrString::String(code)) = &diagnostic.code else { continue };
-        let fix = diagnostic.data.clone().and_then(|data| serde_json::from_value::<FixData>(data).ok());
-        if let Some(fix) = fix {
+        let Some(data) = diagnostic.data.clone() else { continue };
+        let Ok(data) = serde_json::from_value::<ActionData>(data) else { continue };
+        if data.version != doc.version {
+            continue;
+        }
+        if let Some(fix) = data.fix {
             let edits = fix.edits.into_iter().map(|(range, text)| TextEdit::new(range, text)).collect();
             actions.push(CodeActionOrCommand::CodeAction(CodeAction {
                 title: fix.title,
                 kind: Some(CodeActionKind::QUICKFIX),
                 diagnostics: Some(vec![diagnostic.clone()]),
-                edit: Some(edit_for(doc, edits)),
+                edit: Some(edit_for(edits)),
                 is_preferred: Some(!fix.suggestion),
                 ..CodeAction::default()
             }));
@@ -40,10 +41,10 @@ pub fn code_actions(doc: &Document, diagnostics: &[Diagnostic]) -> Vec<CodeActio
             title: format!("Disable {code} for this line"),
             kind: Some(CodeActionKind::QUICKFIX),
             diagnostics: Some(vec![diagnostic.clone()]),
-            edit: Some(edit_for(
-                doc,
-                vec![TextEdit::new(Range::new(at, at), format!("{indent}-- qbx-lint: disable-next-line {code}\n"))],
-            )),
+            edit: Some(edit_for(vec![TextEdit::new(
+                Range::new(at, at),
+                format!("{indent}-- qbx-lint: disable-next-line {code}\n"),
+            )])),
             ..CodeAction::default()
         }));
     }

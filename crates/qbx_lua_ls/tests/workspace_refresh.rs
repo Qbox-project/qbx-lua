@@ -249,6 +249,10 @@ struct Client {
 
 impl Client {
     fn start(root: &Path) -> Self {
+        Self::with_settings(root, json!({}), json!({}))
+    }
+
+    fn with_settings(root: &Path, capabilities: Value, settings: Value) -> Self {
         let (server, connection) = Connection::memory();
         let server = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
@@ -257,7 +261,7 @@ impl Client {
             })
             .unwrap();
         let mut client = Self { connection, server: Some(server), next: 0 };
-        client.request("initialize", json!({"processId": null, "rootUri": path_to_uri(root), "capabilities": {}}));
+        client.request("initialize", json!({"processId": null, "rootUri": path_to_uri(root), "capabilities": capabilities, "initializationOptions": settings}));
         client.notify("initialized", json!({}));
         client
     }
@@ -300,6 +304,214 @@ impl Drop for Client {
         self.notify("exit", Value::Null);
         self.server.take().unwrap().join().unwrap();
     }
+}
+
+#[test]
+fn workspace_folder_notifications_change_the_roots_used_by_refresh() {
+    let fixture = Fixture::new();
+    for folder in ["one/alpha", "two/beta"] {
+        fixture.write(&format!("{folder}/fxmanifest.lua"), "client_script 'main.lua'");
+        fixture.write(&format!("{folder}/main.lua"), "print('ok')");
+    }
+    let mut client = Client::start(&fixture.0.join("one"));
+    let second = json!({"uri":path_to_uri(&fixture.0.join("two")), "name":"two"});
+    let uri = path_to_uri(&fixture.0.join("two/beta/main.lua"));
+    let info = json!({"uri":uri});
+    // Both closed files and a buffer the editor keeps open must follow folder changes.
+    for (step, added) in [true, false, true, false, true, false].into_iter().enumerate() {
+        let event = if added { json!({"added":[second],"removed":[]}) } else { json!({"added":[],"removed":[second]}) };
+        client.notify("workspace/didChangeWorkspaceFolders", json!({"event":event}));
+        if step == 2 {
+            client.open(&uri, "print(UnknownInUnsavedText)");
+        }
+        if step == 4 {
+            let snapshot = client.request("qbx/diagnostics", info.clone());
+            assert!(
+                snapshot["items"].as_array().unwrap().iter().any(|item| item["code"] == "undefined-global"),
+                "{snapshot}"
+            );
+        }
+        for _ in 0..2 {
+            let result = client.request("qbx/fileInfo", info.clone());
+            assert_eq!(result["resource"], if added { json!("beta") } else { Value::Null });
+            client.request("qbx/reindex", Value::Null);
+        }
+    }
+    client.notify("textDocument/didClose", json!({"textDocument": info}));
+    assert!(client.request("qbx/fileInfo", info)["resource"].is_null());
+}
+
+#[test]
+fn watched_membership_and_convar_changes_reconcile_closed_files_and_preserve_open_buffers() {
+    let fixture = Fixture::new();
+    let manifest = "client_script 'main.lua'";
+    let fx = "demo/fxmanifest.lua";
+    fixture.write(fx, manifest);
+    fixture.write("demo/main.lua", "DemoGlobal = 3");
+    fixture.write("demo/use.lua", "print('saved')");
+    fixture.write("server.cfg", "setr my_old_name 1\n");
+    let mut client = Client::start(&fixture.0);
+    let uri = |name| path_to_uri(&fixture.0.join(name));
+    let update = |client: &mut Client, name, kind: u8| {
+        client.notify("workspace/didChangeWatchedFiles", json!({"changes":[{"uri":uri(name),"type":kind}]}));
+    };
+    let side =
+        |client: &mut Client| client.request("qbx/fileInfo", json!({"uri":uri("demo/main.lua")}))["side"].clone();
+    assert_eq!(side(&mut client), "client");
+    std::fs::remove_file(fixture.0.join(fx)).unwrap();
+    update(&mut client, fx, 3);
+    assert_eq!(side(&mut client), "standalone");
+    fixture.write(fx, manifest);
+    update(&mut client, fx, 1);
+    assert_eq!(side(&mut client), "client");
+
+    let consumer = uri("demo/use.lua");
+    client.open(&consumer, "print(DemoGlobal)\nGetConvar('', '')\n");
+    let references = |client: &mut Client| {
+        client.request(
+            "textDocument/definition",
+            json!({"textDocument":{"uri":consumer},"position":{"line":0,"character":9}}),
+        )
+    };
+    assert!(references(&mut client).is_array());
+    let config = "demo/qbxlint.toml";
+    fixture.write(config, "exclude = ['main.lua']");
+    update(&mut client, config, 1);
+    assert!(references(&mut client).is_null());
+    fixture.write(config, "exclude = []");
+    update(&mut client, config, 2);
+    assert!(references(&mut client).is_array());
+
+    let convars = |client: &mut Client| {
+        let result = client.request(
+            "textDocument/completion",
+            json!({"textDocument":{"uri":consumer},"position":{"line":1,"character":11}}),
+        );
+        result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["label"].as_str())
+            .filter(|name| name.starts_with("my_"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(convars(&mut client), ["my_old_name"]);
+    fixture.write("server.cfg", "setr my_new_name 1\n");
+    update(&mut client, "server.cfg", 2);
+    assert_eq!(convars(&mut client), ["my_new_name"]);
+}
+
+#[test]
+fn rename_uses_open_text_and_client_uris_for_globals_and_members() {
+    let fixture = Fixture::new();
+    fixture.write("demo/fxmanifest.lua", "client_scripts { 'main.lua', 'use.lua' }");
+    let source = "AuditGlobal = { field = 1 }";
+    fixture.write("demo/main.lua", source);
+    fixture.write("demo/use.lua", "print(AuditGlobal.field)");
+    let main = path_to_uri(&fixture.0.join("demo/main.lua"));
+    let canonical = path_to_uri(&fixture.0.join("demo/use.lua"));
+    let client_uri = Url::parse(&canonical.as_str().replace("use.lua", "%75se.lua")).unwrap();
+    let mut client =
+        Client::with_settings(&fixture.0, json!({"workspace":{"workspaceEdit":{"documentChanges":true}}}), json!({}));
+    client.open(&main, source);
+    client.open(&client_uri, "-- dirty\nprint(Unknown)\nprint(AuditGlobal.field)");
+    let snapshot = client.request("qbx/diagnostics", json!({"uri":canonical}));
+    assert!(
+        snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["code"] == "undefined-global" && entry["range"]["start"]["line"] == 1),
+        "{snapshot}"
+    );
+    for (column, expected) in [(2, 6), (17, 18)] {
+        let params =
+            json!({"textDocument":{"uri":main}, "position":{"line":0,"character":column}, "newName":"Replaced"});
+        let result = client.request("textDocument/rename", params);
+        let changed = result["documentChanges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["textDocument"]["uri"] == client_uri.as_str())
+            .unwrap();
+        assert_eq!(changed["textDocument"]["version"], 1);
+        assert_eq!(changed["edits"][0]["range"]["start"], json!({"line":2,"character":expected}));
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn different_resource_path_case_does_not_split_the_workspace_on_windows() {
+    let fixture = Fixture::new();
+    fixture.write("[qbx]/demo/fxmanifest.lua", "client_scripts { 'main.lua', 'use.lua' }");
+    fixture.write("[qbx]/demo/main.lua", "AuditGlobal = 7");
+    fixture.write("[qbx]/demo/use.lua", "print(AuditGlobal)");
+    let main = path_to_uri(&fixture.0.join("[qbx]/DEMO/MAIN.lua"));
+    let mut client = Client::start(&fixture.0);
+    client.open(&main, "-- unsaved\nAuditGlobal = 7");
+    let manifest = path_to_uri(&fixture.0.join("[qbx]/DEMO/fxmanifest.lua"));
+    client.notify("workspace/didChangeWatchedFiles", json!({"changes":[{"uri":manifest, "type":2}]}));
+    for _ in 0..2 {
+        assert_eq!(client.request("qbx/status", Value::Null)["resources"], 1);
+        let info = client.request("qbx/fileInfo", json!({"uri":main}));
+        assert_eq!(info, json!({"resource":"demo", "side":"client"}));
+        let params = json!({"textDocument":{"uri":main}, "position":{"line":1,"character":4}, "newName":"Replaced"});
+        let result = client.request("textDocument/rename", params);
+        assert_eq!(result["changes"].as_object().unwrap().len(), 2);
+        assert_eq!(result["changes"][main.as_str()][0]["range"]["start"]["line"], 1);
+        client.request("qbx/reindex", Value::Null);
+    }
+}
+
+#[test]
+fn global_rename_respects_sides_and_refuses_library_and_runtime_targets() {
+    let fixture = Fixture::new();
+    let source = "Settings = 1\nprint(Settings)\nprint(Vendor)\n";
+    fixture.write("workspace/demo/fxmanifest.lua", "client_script 'main.lua'\nserver_script 'other.lua'");
+    fixture.write("workspace/demo/main.lua", source);
+    fixture.write("workspace/demo/other.lua", source);
+    fixture.write("workspace/standalone.lua", source);
+    fixture.write("lib/types.lua", "Vendor = {}");
+    let root = fixture.0.join("workspace");
+    let mut client = Client::with_settings(&root, json!({}), json!({"library":[fixture.0.join("lib")]}));
+    for path in ["demo/main.lua", "standalone.lua"] {
+        let uri = path_to_uri(&root.join(path));
+        client.open(&uri, source);
+        let params = |line, character| json!({"textDocument":{"uri":uri}, "position":{"line":line,"character":character},"newName":"Updated"});
+        for at in [params(2, 7), params(1, 1)] {
+            assert!(client.request("textDocument/prepareRename", at.clone()).is_null());
+            assert!(client.request("textDocument/rename", at).is_null());
+        }
+        let result = client.request("textDocument/rename", params(0, 3));
+        assert_eq!(result["changes"].as_object().unwrap().len(), 1);
+        assert_eq!(result["changes"][uri.as_str()].as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn global_rename_includes_both_sides_of_a_shared_definition_and_never_just_its_uses() {
+    let fixture = Fixture::new();
+    fixture
+        .write("app/fxmanifest.lua", "shared_script 'shared.lua'\nclient_script 'main.lua'\nserver_script 'other.lua'");
+    fixture.write("app/shared.lua", "BasePrice = 42");
+    let source = "print(BasePrice)";
+    fixture.write("app/main.lua", source);
+    fixture.write("app/other.lua", source);
+    let uri = path_to_uri(&fixture.0.join("app/main.lua"));
+    let mut client = Client::start(&fixture.0);
+    client.open(&uri, source);
+    let params = json!({"textDocument":{"uri":uri}, "position":{"line":0,"character":8}, "newName":"FinalPrice"});
+    let result = client.request("textDocument/rename", params.clone());
+    assert_eq!(result["changes"].as_object().unwrap().len(), 3);
+    // The disk changed before a watch notification arrived. Do not disconnect both uses.
+    fixture.write("app/shared.lua", "NewPrice = 42");
+    assert!(client.request("textDocument/prepareRename", params.clone()).is_null());
+    assert!(client.request("textDocument/rename", params.clone()).is_null());
+    fixture.write("app/shared.lua", "_G.BasePrice = 42");
+    client.request("qbx/reindex", Value::Null);
+    assert!(client.request("textDocument/prepareRename", params.clone()).is_null());
+    assert!(client.request("textDocument/rename", params).is_null());
 }
 
 #[test]

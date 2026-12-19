@@ -107,6 +107,58 @@ fn valid_utf8_including_replacement_characters_remains_editable() {
 }
 
 #[test]
+fn sibling_configuration_errors_only_matter_for_actual_loaders() {
+    let fixture = Fixture::new();
+    let manifest = "fx_version 'cerulean'\ngame 'gta5'\nclient_script 'main.lua'\n";
+    for folder in ["clean", "sibling"] {
+        fixture.write(&format!("{folder}/fxmanifest.lua"), manifest);
+        fixture.write(&format!("{folder}/main.lua"), "print('ok')\n");
+    }
+    fixture.write("clean/qbxlint.toml", "root = true\n");
+    fixture.write("sibling/qbxlint.toml", "[rules\n");
+    assert_success(&fixture.run(&["clean/main.lua"]));
+    fixture.write("clean/unlisted.lua", "print('ok')\n");
+    assert_success(&fixture.run(&["clean/unlisted.lua"]));
+    fixture.write("sibling/fxmanifest.lua", format!("{manifest}client_script '@clean/unlisted.lua'\n"));
+    let result = fixture.run(&["clean/unlisted.lua"]);
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("sibling"));
+}
+
+#[test]
+fn native_fixes_require_the_right_side_and_the_original_runtime_bindings() {
+    let fixture = Fixture::new();
+    for (side, source) in [
+        ("server", "print(GetPlayerPed(-1))"),
+        ("shared", "print(GetPlayerPed(-1))"),
+        ("shared", "if IsDuplicityVersion() then print(GetPlayerPed(-1)) end"),
+        ("shared", "local IsDuplicityVersion = function() return false end\nif not IsDuplicityVersion() then print(GetPlayerPed(-1)) end"),
+        ("shared", "function IsDuplicityVersion() return false end\nif not IsDuplicityVersion() then print(GetPlayerPed(-1)) end"),
+        ("shared", "local lib = { context = 'client' }\nif lib.context == 'client' then print(GetPlayerPed(-1)) end"),
+        ("shared", "print(IsDuplicityVersion() and MaybeFalse() or GetPlayerPed(-1))"),
+        ("client", "local PlayerPedId = 42\nprint(GetPlayerPed(-1), PlayerPedId)"),
+        ("client", "PlayerPedId = function() return 0 end\nprint(GetPlayerPed(-1))"),
+        ("client", "Wait = function(t) print(t) end\nCitizen.Wait(100)"),
+        ("client", "Citizen.Wait = function(t) print(t) end\nCitizen.Wait(0)"),
+        ("client", "Citizen['Wait'] = function(t) print(t) end\nCitizen.Wait(0)"),
+        ("client", "Citizen.Wait += 1\nCitizen.Wait(0)"),
+        ("client", "print(GetHashKey( -- keep this\n 'adder'))"),
+        ("client", "print(GetPlayerPed( -- keep this\n -1))"),
+    ] {
+        fixture.write("app/fxmanifest.lua", format!("fx_version 'cerulean'\ngame 'gta5'\n{side}_script 'main.lua'\n"));
+        let text = format!("{source}\n");
+        fixture.write("app/main.lua", &text);
+        let output = fixture.run(&["--fix", "app/main.lua"]);
+        assert_ne!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(fixture.read("app/main.lua"), text.as_bytes(), "{side} {source}");
+    }
+    fixture.write("app/fxmanifest.lua", "fx_version 'cerulean'\ngame 'gta5'\nshared_script 'main.lua'\n");
+    fixture.write("app/main.lua", "if not IsDuplicityVersion() then print(GetPlayerPed(-1)) end\nCitizen.Wait(0)\n");
+    assert_success(&fixture.run(&["--fix", "app/main.lua"]));
+    assert_eq!(fixture.read("app/main.lua"), b"if not IsDuplicityVersion() then print(PlayerPedId()) end\nWait(0)\n");
+}
+
+#[test]
 fn hash_fixes_leave_standalone_calls_valid() {
     let fixture = Fixture::new();
     fixture.write("main.lua", "GetHashKey('adder')\nprint(GetHashKey('adder'))\n");

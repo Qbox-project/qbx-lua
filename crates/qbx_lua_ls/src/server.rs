@@ -22,7 +22,48 @@ use crate::features::{
 use crate::index::{normalize_path, Changes, FileOrigin};
 use crate::workspace::{uri_to_path, ScanStats, Workspace, MAX_INDEX_PASSES};
 
-pub type Documents = FxHashMap<Url, Document>;
+/// The client and the index may spell the same file differently (e.g. C: vs c%3A).
+/// Use the same key as the index for lookups and keep the client's URI for replies.
+#[derive(Default)]
+pub struct Documents {
+    open: FxHashMap<PathBuf, Document>,
+    versioned_edits: bool,
+}
+
+impl Documents {
+    pub fn by_path(&self, path: &std::path::Path) -> Option<&Document> {
+        self.open.get(&normalize_path(path))
+    }
+
+    pub fn get(&self, uri: &Url) -> Option<&Document> {
+        self.by_path(&uri_to_path(uri)?)
+    }
+
+    fn get_mut(&mut self, uri: &Url) -> Option<&mut Document> {
+        self.open.get_mut(&normalize_path(&uri_to_path(uri)?))
+    }
+
+    fn uris(&self) -> impl Iterator<Item = Url> + '_ {
+        self.open.values().map(|doc| doc.uri.clone())
+    }
+
+    pub fn edit(&self, changes: std::collections::HashMap<Url, Vec<TextEdit>>) -> WorkspaceEdit {
+        if !self.versioned_edits {
+            return WorkspaceEdit { changes: Some(changes), ..WorkspaceEdit::default() };
+        }
+        let edits = changes
+            .into_iter()
+            .map(|(uri, edits)| {
+                let version = self.get(&uri).map(|doc| doc.version);
+                TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier { uri, version },
+                    edits: edits.into_iter().map(OneOf::Left).collect(),
+                }
+            })
+            .collect();
+        WorkspaceEdit { document_changes: Some(DocumentChanges::Edits(edits)), ..WorkspaceEdit::default() }
+    }
+}
 
 /// Opening the file shows everything; the workspace overview only needs to say "look here".
 const MAX_PROBLEMS_PER_CLOSED_FILE: usize = 100;
@@ -135,6 +176,13 @@ impl WorkspacePass {
 
 pub fn capabilities() -> ServerCapabilities {
     ServerCapabilities {
+        workspace: Some(WorkspaceServerCapabilities {
+            workspace_folders: Some(WorkspaceFoldersServerCapabilities {
+                supported: Some(true),
+                change_notifications: Some(OneOf::Left(true)),
+            }),
+            ..WorkspaceServerCapabilities::default()
+        }),
         text_document_sync: Some(TextDocumentSyncCapability::Options(TextDocumentSyncOptions {
             open_close: Some(true),
             change: Some(TextDocumentSyncKind::INCREMENTAL),
@@ -275,10 +323,17 @@ impl Server {
             .and_then(|workspace| workspace.did_change_watched_files.as_ref())
             .and_then(|watched| watched.dynamic_registration)
             .unwrap_or(false);
+        let versioned_edits = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.workspace_edit.as_ref())
+            .and_then(|edit| edit.document_changes)
+            .unwrap_or(false);
         Self {
             connection,
             ws,
-            docs: Documents::default(),
+            docs: Documents { versioned_edits, ..Documents::default() },
             settings,
             snippet_support,
             trigger_suggest,
@@ -316,12 +371,12 @@ impl Server {
         // File IDs start over, and the scan indexed every file against the others.
         self.pending.clear();
         self.log_config_notes();
-        self.dirty.extend(self.docs.keys().cloned());
+        self.dirty.extend(self.docs.uris());
         // Restore unsaved text before any request or closed-file diagnostic can see the
         // rebuilt index. A second pass settles types shared between open documents.
         self.flush_index();
         self.ws.link_imports();
-        self.dirty.extend(self.docs.keys().cloned());
+        self.dirty.extend(self.docs.uris());
         self.flush_index();
         self.stale_resources.clear();
         self.stale_files.clear();
@@ -452,9 +507,10 @@ impl Server {
             // passed on in turn.
             let open = self
                 .docs
-                .iter()
-                .filter(|(_, doc)| self.ws.index.file_id(&doc.path).is_some_and(|id| reached.contains(&id)));
-            let readers: Vec<Url> = open.map(|(uri, _)| uri.clone()).collect();
+                .open
+                .values()
+                .filter(|doc| self.ws.index.file_id(&doc.path).is_some_and(|id| reached.contains(&id)));
+            let readers: Vec<Url> = open.map(|doc| doc.uri.clone()).collect();
             self.sync_readers = !readers.is_empty();
             self.dirty.extend(readers);
             self.index_dirty();
@@ -463,7 +519,7 @@ impl Server {
 
     /// The files of the open documents.
     fn open_files(&self) -> FxHashSet<crate::index::FileId> {
-        self.docs.values().filter_map(|doc| self.ws.index.file_id(&doc.path)).collect()
+        self.docs.open.values().filter_map(|doc| self.ws.index.file_id(&doc.path)).collect()
     }
 
     /// Indexes the documents edited since the index last held them.
@@ -481,6 +537,11 @@ impl Server {
             if let Some(doc) = self.docs.get_mut(&uri) {
                 // A full scan reallocates file IDs, including the reserved slots for manifests.
                 doc.file = self.ws.index.allocate(&doc.path);
+                // An explicitly loaded dependency can still be in the new scan. Otherwise a
+                // buffer left open by the client must not recreate its removed resource.
+                if doc.detached && self.ws.index.file(doc.file).is_none() {
+                    continue;
+                }
                 let is_source = !qbx_lua_analysis::project::is_not_source(doc.text.as_bytes());
                 if !doc.is_manifest() && is_source && !self.ws.lint_config.is_excluded(&doc.path) {
                     relink |= self.ws.index.file(doc.file).is_none();
@@ -527,7 +588,7 @@ impl Server {
             return;
         }
         let crossrefs = self.ws.crossrefs();
-        let uris: Vec<Url> = self.docs.keys().cloned().collect();
+        let uris: Vec<Url> = self.docs.uris().collect();
         for uri in uris {
             self.publish(&uri, &crossrefs);
         }
@@ -546,11 +607,9 @@ impl Server {
         // A client spells the URI of a file in its own way, as VS Code does with `file:///c%3A/...`,
         // so the documents it has open are found by path. Reporting an open file here as well would
         // replace what it shows with this list, which has no hints.
-        let open: FxHashMap<PathBuf, Url> =
-            self.docs.iter().map(|(uri, doc)| (normalize_path(&doc.path), uri.clone())).collect();
         while let Some(target) = pass.targets.pop() {
             pass.checked.insert(target.uri.clone());
-            if let Some(doc) = open.get(&normalize_path(&target.path)).and_then(|uri| self.docs.get(uri)) {
+            if let Some(doc) = self.docs.by_path(&target.path) {
                 if let Some(resource) = target.resource {
                     let usage = qbx_lua_analysis::locale::locale_usage(&doc.chunk);
                     pass.locale_usage.entry(resource).or_default().push(usage);
@@ -587,8 +646,7 @@ impl Server {
                 self.workspace_reported.iter().filter(|uri| !pass.checked.contains(*uri)).cloned().collect();
             for uri in gone {
                 self.workspace_reported.remove(&uri);
-                let is_open = uri_to_path(&uri).is_some_and(|path| open.contains_key(&normalize_path(&path)));
-                if !is_open {
+                if self.docs.get(&uri).is_none() {
                     self.notify::<notif::PublishDiagnostics>(PublishDiagnosticsParams {
                         uri,
                         diagnostics: Vec::new(),
@@ -659,7 +717,9 @@ impl Server {
 
     fn publish(&self, uri: &Url, crossrefs: &qbx_lua_analysis::crossref::CrossRefs) {
         let Some(doc) = self.docs.get(uri) else { return };
-        let diagnostics = if self.settings.diagnostics.enable.unwrap_or(true) {
+        let diagnostics = if self.settings.diagnostics.enable.unwrap_or(true)
+            && (!doc.detached || self.ws.index.file(doc.file).is_some())
+        {
             diagnostics::diagnostics(&self.ws, doc, &self.settings.rule_settings(), crossrefs)
         } else {
             Vec::new()
@@ -693,13 +753,13 @@ impl Server {
                     let cleared = PublishDiagnosticsParams { uri, diagnostics: Vec::new(), version: None };
                     self.notify::<notif::PublishDiagnostics>(cleared);
                 }
-                let mut doc = Document::new(item.uri.clone(), path, item.version, item.text);
+                let mut doc = Document::new(item.uri.clone(), self.ws.indexed_path(path), item.version, item.text);
                 if doc.is_manifest() {
                     self.ws.side_and_resource(&doc.path);
                     doc.file = self.ws.index.allocate(&doc.path);
                 }
                 self.dirty.insert(item.uri.clone());
-                self.docs.insert(item.uri, doc);
+                self.docs.open.insert(opened, doc);
             }
             notif::DidChangeTextDocument::METHOD => {
                 let Ok(params) = serde_json::from_value::<DidChangeTextDocumentParams>(params) else { return };
@@ -712,7 +772,9 @@ impl Server {
             notif::DidSaveTextDocument::METHOD => {
                 let Ok(params) = serde_json::from_value::<DidSaveTextDocumentParams>(params) else { return };
                 let uri = params.text_document.uri;
-                if let Some(path) = uri_to_path(&uri).filter(|p| is_manifest_file(p)) {
+                if let Some(path) = uri_to_path(&uri)
+                    .filter(|p| is_manifest_file(p) && !self.docs.get(&uri).is_some_and(|doc| doc.detached))
+                {
                     self.ws.reload_manifest(&path);
                 }
                 self.mark_resource_stale(&uri);
@@ -722,8 +784,11 @@ impl Server {
             notif::DidCloseTextDocument::METHOD => {
                 let Ok(params) = serde_json::from_value::<DidCloseTextDocumentParams>(params) else { return };
                 let uri = params.text_document.uri;
-                if let Some(doc) = self.docs.remove(&uri) {
-                    if !doc.is_manifest() {
+                let Some(path) = uri_to_path(&uri) else { return };
+                let mut detached = false;
+                if let Some(doc) = self.docs.open.remove(&normalize_path(&path)) {
+                    detached = doc.detached && self.ws.index.file(doc.file).is_none();
+                    if !doc.is_manifest() && !detached {
                         // What the document declared without saving is gone again for its readers too.
                         self.ws.index_path_tracked(&doc.path, FileOrigin::Workspace, &mut self.pending);
                         self.sync_readers = true;
@@ -731,6 +796,17 @@ impl Server {
                 }
                 self.dirty.remove(&uri);
                 self.mark_resource_stale(&uri);
+                let settings = &self.settings.diagnostics;
+                if detached || !settings.enable.unwrap_or(true) || !settings.workspace.unwrap_or(true) {
+                    // There will be no closed-file pass to replace the buffer's diagnostics.
+                    self.workspace_reported.remove(&uri);
+                    self.notify::<notif::PublishDiagnostics>(PublishDiagnosticsParams {
+                        uri,
+                        diagnostics: Vec::new(),
+                        version: None,
+                    });
+                    return;
+                }
                 // From here on the file is reported with the files nobody has open, under the URI
                 // the index has for it. When the client spelled it differently, what the open
                 // document showed is cleared under the client's spelling.
@@ -744,6 +820,32 @@ impl Server {
                     _ => {
                         self.workspace_reported.insert(uri);
                     }
+                }
+            }
+            notif::DidChangeWorkspaceFolders::METHOD => {
+                let Ok(params) = serde_json::from_value::<DidChangeWorkspaceFoldersParams>(params) else { return };
+                let mut roots = self.ws.roots.clone();
+                for folder in params.event.removed {
+                    if let Some(path) = uri_to_path(&folder.uri) {
+                        roots.retain(|root| normalize_path(root) != normalize_path(&path));
+                    }
+                }
+                for folder in params.event.added {
+                    if let Some(path) = uri_to_path(&folder.uri) {
+                        if !roots.iter().any(|root| normalize_path(root) == normalize_path(&path)) {
+                            roots.push(path);
+                        }
+                    }
+                }
+                if roots != self.ws.roots {
+                    let under = |path: &std::path::Path, folders: &[PathBuf]| {
+                        folders.iter().any(|folder| path.starts_with(normalize_path(folder)))
+                    };
+                    for (path, doc) in &mut self.docs.open {
+                        doc.detached = !under(path, &roots) && (doc.detached || under(path, &self.ws.roots));
+                    }
+                    self.ws.roots = roots;
+                    self.reindex();
                 }
             }
             notif::DidChangeWatchedFiles::METHOD => {
@@ -761,7 +863,7 @@ impl Server {
                         self.reindex();
                     } else {
                         self.workspace_stale = true;
-                        self.dirty.extend(self.docs.keys().cloned());
+                        self.dirty.extend(self.docs.uris());
                     }
                 }
             }
@@ -773,20 +875,35 @@ impl Server {
         // Saving an open document also writes it to disk, which the client reports here as well. The
         // save already marked what it changes as stale, so the write changes nothing more, except for
         // a manifest, which may change what every resource imports.
-        let open: FxHashSet<PathBuf> = self.docs.values().map(|doc| normalize_path(&doc.path)).collect();
         let saved_open_script = |change: &FileEvent| {
             change.typ == FileChangeType::CHANGED
-                && uri_to_path(&change.uri)
-                    .is_some_and(|path| !is_manifest_file(&path) && open.contains(&normalize_path(&path)))
+                && uri_to_path(&change.uri).is_some_and(|path| {
+                    path.extension().is_some_and(|ext| ext == "lua")
+                        && !is_manifest_file(&path)
+                        && self.docs.by_path(&path).is_some()
+                })
         };
         let changes: Vec<FileEvent> = changes.into_iter().filter(|change| !saved_open_script(change)).collect();
         if changes.is_empty() {
             return;
         }
+        // A new or removed manifest can move existing scripts between resources. Configuration
+        // can also add or remove files. Reconcile membership once per batch, restoring open text.
+        if changes.iter().any(|change| {
+            uri_to_path(&change.uri).is_some_and(|path| {
+                (is_manifest_file(&path) && change.typ != FileChangeType::CHANGED)
+                    || path
+                        .file_name()
+                        .is_some_and(|name| qbx_lua_analysis::config::CONFIG_FILE_NAMES.iter().any(|n| name == *n))
+                    || is_lua_ls_config(&path)
+            })
+        }) {
+            self.reindex();
+            return;
+        }
         // Manifests, the configured imports and new files that a glob import names change which
         // files each resource imports.
         let mut relink = false;
-        let mut config_changed = false;
         // Server configs change the convars every file may read, so everything is checked again.
         let mut everything = false;
         // The resources the changed files belong to, whose other files and locale keys may follow.
@@ -803,11 +920,10 @@ impl Server {
         let mut changed = Changes::default();
         for change in changes {
             let Some(path) = uri_to_path(&change.uri) else { continue };
+            let path = self.ws.indexed_path(path);
             if path.extension().is_some_and(|e| e == "cfg") {
                 qbx_lua_analysis::startup::clear_cache();
                 everything = true;
-            } else if path.extension().is_some_and(|e| e == "toml") || is_lua_ls_config(&path) {
-                config_changed = true;
             } else if is_manifest_file(&path) {
                 // A manifest appearing or vanishing changes which resources count as installed.
                 qbx_lua_analysis::startup::clear_cache();
@@ -826,7 +942,7 @@ impl Server {
                     }
                 }
             } else if path.extension().is_some_and(|e| e == "lua") {
-                if !self.docs.contains_key(&change.uri) {
+                if self.docs.by_path(&path).is_none() {
                     self.ws.index_path_tracked(&path, FileOrigin::Workspace, &mut changed);
                 }
                 relink |= change.typ == FileChangeType::CREATED;
@@ -836,17 +952,15 @@ impl Server {
                 resources.insert(self.resource_at(&path));
             }
         }
-        if config_changed {
-            self.ws.reload_config();
-            self.ws.resync_sides();
-            self.log_config_notes();
+        if everything {
+            self.ws.reload_convars();
         }
-        if relink || config_changed {
+        if relink {
             self.ws.link_imports();
         }
         stale.extend(self.ws.index.readers_of(&changed, &FxHashSet::default()));
         let refreshed = self.ws.refresh_readers(stale, &self.open_files(), MAX_INDEX_PASSES);
-        if everything || relink || config_changed {
+        if everything || relink {
             self.workspace_stale = true;
         } else {
             // Only the resources of the changed files, the readers of what they declare and the
@@ -857,7 +971,7 @@ impl Server {
             self.stale_resources.extend(resources);
             self.stale_files.extend(refreshed.reached);
         }
-        self.dirty.extend(self.docs.keys().cloned());
+        self.dirty.extend(self.docs.uris());
         self.sync_readers = true;
     }
 
@@ -943,7 +1057,7 @@ impl Server {
             }
             req::PrepareRenameRequest::METHOD => {
                 let p: TextDocumentPositionParams = params(raw)?;
-                reply(references::prepare_rename(&self.ws, self.doc(&p.text_document.uri)?, p.position))
+                reply(references::prepare_rename(&self.ws, &self.docs, self.doc(&p.text_document.uri)?, p.position))
             }
             req::Rename::METHOD => {
                 let p: RenameParams = params(raw)?;
@@ -960,7 +1074,7 @@ impl Server {
             }
             req::CodeActionRequest::METHOD => {
                 let p: CodeActionParams = params(raw)?;
-                reply(code_action::code_actions(self.doc(&p.text_document.uri)?, &p.context.diagnostics))
+                reply(code_action::code_actions(&self.docs, self.doc(&p.text_document.uri)?, &p.context.diagnostics))
             }
             req::FoldingRangeRequest::METHOD => {
                 let p: FoldingRangeParams = params(raw)?;
@@ -1012,7 +1126,7 @@ impl Server {
             "qbx/status" => Ok(json!({
                 "files": self.ws.index.file_count(),
                 "resources": self.ws.index.resources.len(),
-                "openDocuments": self.docs.len(),
+                "openDocuments": self.docs.open.len(),
                 "natives": qbx_fivem_data::native_count(),
             })),
             "qbx/rules" => {

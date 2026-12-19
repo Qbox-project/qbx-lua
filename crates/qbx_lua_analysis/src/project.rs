@@ -467,6 +467,7 @@ pub fn with_loaded_imports(imports: Vec<(&str, Side)>) -> Vec<(&str, Side)> {
 /// what it read for them, since many resources often import the same files.
 #[derive(Default)]
 pub struct ResourceLocator {
+    loader_search: Option<Arc<Config>>,
     roots: FxHashMap<PathBuf, FxHashMap<String, PathBuf>>,
     lua_files: FxHashMap<PathBuf, Vec<PathBuf>>,
     summaries: FxHashMap<PathBuf, Option<FileSummary>>,
@@ -549,12 +550,13 @@ impl ResourceLocator {
     /// imports name files of it, with the path of each such import inside it.
     pub fn loaders(&mut self, resource_root: &Path, name: &str, config: &Config) -> Vec<(PathBuf, String)> {
         let Some(dir) = Self::resources_dir(resource_root) else { return Vec::new() };
+        let search = self.loader_search.get_or_insert_with(|| Arc::new(config.for_loader_search())).clone();
         let mut roots: Vec<PathBuf> = self.resource_roots(dir).values().cloned().collect();
         roots.sort();
         let mut found = Vec::new();
         for root in roots.into_iter().filter(|root| root != resource_root) {
             let Some((manifest_path, manifest)) = self.manifest_of(&root) else { continue };
-            for (pattern, _) in resource_imports(manifest, manifest_path, config) {
+            for (pattern, _) in resource_imports(manifest, manifest_path, &search) {
                 match split_import(&pattern) {
                     Some((imported, path)) if imported.eq_ignore_ascii_case(name) => {
                         found.push((root.clone(), path.to_string()));
@@ -664,8 +666,11 @@ impl Resource {
             .map(|file| side_of(&manifest, &file.relative).is_none().then_some(file.relative.as_str()))
             .collect();
         let loads_any = |path: &str| unlisted.iter().flatten().any(|relative| import_loads(path, relative));
-        let loader_paths: Vec<(PathBuf, String)> =
-            locator.loaders(root, &name, config).into_iter().filter(|(_, path)| loads_any(path)).collect();
+        let loader_paths: Vec<(PathBuf, String)> = if unlisted.iter().any(Option::is_some) {
+            locator.loaders(root, &name, config).into_iter().filter(|(_, path)| loads_any(path)).collect()
+        } else {
+            Vec::new()
+        };
         for file in &files {
             match file.side {
                 None if !loader_paths.iter().any(|(_, path)| import_loads(path, &file.relative)) => {

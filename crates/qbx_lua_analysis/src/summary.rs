@@ -138,6 +138,31 @@ impl FieldDefs<'_> {
         let side = self.regions.side_at(at);
         self.functions.push(FunctionDef { path, signature, side });
     }
+
+    fn assigned_field(&mut self, target: &Expr) {
+        let (base, field, span) = match &target.kind {
+            ExprKind::Field { base, name, .. } => (base, &name.text, name.span),
+            ExprKind::Index { base, index, .. } => {
+                let Some(key) = index.as_string() else { return };
+                (base, key, index.span)
+            }
+            _ => return,
+        };
+        let ExprKind::Name(base) = &base.unparen().kind else { return };
+        if !self.is_global(base) {
+            return;
+        }
+        if matches!(base.text.as_str(), "_ENV" | "_G") {
+            self.env_defs.push(GlobalDef {
+                name: field.clone(),
+                span,
+                is_function: false,
+                at_file_scope: self.depth == 0,
+            });
+        } else {
+            self.out.push((base.text.clone(), field.clone()));
+        }
+    }
 }
 
 impl<'ast> Visitor<'ast> for FieldDefs<'_> {
@@ -191,22 +216,10 @@ impl<'ast> Visitor<'ast> for FieldDefs<'_> {
                     self.push_function(path, signature, stmt.span.start);
                 }
                 for target in targets {
-                    if let ExprKind::Field { base, name, .. } = &target.kind {
-                        if let ExprKind::Name(base) = &base.kind {
-                            if self.is_global(base) && matches!(base.text.as_str(), "_ENV" | "_G") {
-                                self.env_defs.push(GlobalDef {
-                                    name: name.text.clone(),
-                                    span: name.span,
-                                    is_function: false,
-                                    at_file_scope: self.depth == 0,
-                                });
-                            } else if self.is_global(base) {
-                                self.out.push((base.text.clone(), name.text.clone()));
-                            }
-                        }
-                    }
+                    self.assigned_field(target);
                 }
             }
+            StmtKind::CompoundAssign { target, .. } => self.assigned_field(target),
             _ => {}
         }
         visit::walk_stmt(self, stmt);

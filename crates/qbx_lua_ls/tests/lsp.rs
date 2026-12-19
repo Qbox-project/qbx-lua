@@ -10561,6 +10561,15 @@ fn qbxlint_toml_sets_strict_per_folder_over_the_editor() {
 }
 
 #[test]
+fn closing_a_document_without_workspace_diagnostics_clears_the_open_result() {
+    let mut client = Client::start_with_options(fixture_root(), json!({}), json!({"diagnostics":{"workspace":false}}));
+    client.open_with(CLIENT, "print(UnknownWhileOpen)");
+    assert!(!client.diagnostics_for(CLIENT).is_empty());
+    client.notify("textDocument/didClose", json!({"textDocument":{"uri":client.uri(CLIENT)}}));
+    assert!(client.diagnostics_for(CLIENT).is_empty());
+}
+
+#[test]
 fn workspace_ignore_dir_skips_dependencies_and_updates_open_and_closed_files() {
     let options = json!({ "workspace": { "ignoreDir": ["[core]"] } });
     let mut client = Client::start_with_options(fixture_root(), json!({}), options);
@@ -16413,6 +16422,48 @@ fn completes_locale_keys_convars_and_state_bags() {
     let definition = client.request("textDocument/definition", client.position_params(SHOP_CLIENT, l, c));
     assert!(definition[0]["uri"].as_str().unwrap().ends_with("locales/en.json"), "{definition}");
     assert_eq!(definition[0]["range"]["start"]["line"], 2);
+}
+
+#[test]
+fn rename_rejects_implicit_bindings_and_capture_in_both_directions() {
+    let mut client = Client::start(fixture_root());
+    let text = "local t = { id = 1 }\nfunction t:get() return self.id end\nlocal id in t\nprint(id)\nlocal price = 3\ndo local item = 5 print(price, item) end\nprint(External)\n";
+    client.open_with(CLIENT, text);
+    for (needle, new_name, prepare) in [
+        ("self.id", "vehicle", false),
+        ("id in", "key", false),
+        ("id)", "key", false),
+        ("price =", "item", true),
+        ("price =", "External", true),
+    ] {
+        let (line, col) = pos(text, needle, 1);
+        let mut params = client.position_params(CLIENT, line, col);
+        assert_eq!(client.request("textDocument/prepareRename", params.clone()).is_object(), prepare, "{needle}");
+        params["newName"] = json!(new_name);
+        assert!(client.request("textDocument/rename", params).is_null(), "{needle}");
+    }
+    let renamed = renamed_text(&mut client, CLIENT, text, "price =", 1);
+    assert_eq!(renamed, text.replace("price", "renamed"));
+}
+
+#[test]
+fn quick_fixes_are_versioned_and_stale_diagnostics_are_ignored() {
+    let mut client = Client::start_with_capabilities(
+        fixture_root(),
+        json!({"workspace":{"workspaceEdit":{"documentChanges":true}}}),
+    );
+    client.open_with(CLIENT, "Citizen.Wait(100)\nprint(UnknownInFirstVersion)\n");
+    client.diagnostics_for(CLIENT);
+    let uri = client.uri(CLIENT).to_string();
+    let diagnostics = client.diagnostics[&uri].clone();
+    let params =
+        json!({"textDocument":{"uri":uri}, "range":diagnostics[0]["range"], "context":{"diagnostics":diagnostics}});
+    let actions = client.request("textDocument/codeAction", params.clone());
+    assert_eq!(actions[0]["edit"]["documentChanges"][0]["textDocument"]["version"], 1);
+    assert!(actions.as_array().unwrap().iter().any(|a| a["title"] == "Disable undefined-global for this line"));
+    client.change(CLIENT, 2, "local value = 42\nprint(value)\nCitizen.Wait(100)\n");
+    let stale = client.request("textDocument/codeAction", params);
+    assert_eq!(stale, json!([]));
 }
 
 #[test]

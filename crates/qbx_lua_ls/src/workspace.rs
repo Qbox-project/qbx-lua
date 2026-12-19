@@ -51,6 +51,8 @@ pub struct Workspace {
     /// Convars assigned with `set`, `setr` or `sets` in the workspace's .cfg files.
     pub cfg_convars: Vec<SmolStr>,
     locator: ResourceLocator,
+    /// Like the file index, identify a resource by its normalized path while retaining its spelling.
+    resource_ids: FxHashMap<PathBuf, ResourceId>,
     /// The resource folder of each folder looked up, until a manifest appears, changes or vanishes.
     resource_roots: FxHashMap<PathBuf, Option<PathBuf>>,
 }
@@ -136,6 +138,7 @@ impl Workspace {
         let mut stats = ScanStats::default();
         self.index.clear_workspace();
         self.locator = ResourceLocator::default();
+        self.resource_ids.clear();
         self.resource_roots.clear();
         self.reload_config();
         let roots: Vec<(PathBuf, FileOrigin)> = self
@@ -158,7 +161,7 @@ impl Workspace {
         stats.files += self.index_dependencies();
         self.link_imports();
         self.reindex_all();
-        self.cfg_convars = cfg_convars(&self.roots, &self.lint_config);
+        self.reload_convars();
         stats.resources = self.index.resources.len();
         stats.millis = started.elapsed().as_millis();
         stats
@@ -210,8 +213,9 @@ impl Workspace {
     }
 
     fn ensure_resource(&mut self, root: &Path) -> Option<ResourceId> {
-        if let Some(id) = self.index.resources.iter().position(|r| r.root == root) {
-            return Some(id as ResourceId);
+        let key = normalize_path(root);
+        if let Some(id) = self.resource_ids.get(&key) {
+            return Some(*id);
         }
         let manifest_path = manifest_path(root)?;
         if self.lint_config.workspace_excludes(&manifest_path) {
@@ -229,7 +233,9 @@ impl Workspace {
             imports: Vec::new(),
             escrowed: qbx_lua_analysis::project::is_escrowed_resource(root),
         });
-        Some(self.index.resources.len() as ResourceId - 1)
+        let id = self.index.resources.len() as ResourceId - 1;
+        self.resource_ids.insert(key, id);
+        Some(id)
     }
 
     pub fn reload_manifest(&mut self, manifest_file: &Path) {
@@ -238,10 +244,11 @@ impl Workspace {
         }
         self.resource_roots.clear();
         let Some(root) = manifest_file.parent() else { return };
-        let Some(id) = self.index.resources.iter().position(|r| r.root == root) else {
+        let Some(&id) = self.resource_ids.get(&normalize_path(root)) else {
             self.ensure_resource(root);
             return;
         };
+        let id = id as usize;
         let Ok(source) = read_source(manifest_file) else { return };
         self.index.resources[id].manifest = Manifest::from_chunk(&parse(&source));
         let files = self.index.resources[id].files.clone();
@@ -272,20 +279,24 @@ impl Workspace {
         root
     }
 
-    /// Re-indexes the files whose side a changed configuration moves, since the side decides the
-    /// globals and `(server)` or `(client)` annotations a file sees.
-    pub fn resync_sides(&mut self) {
-        let files: Vec<(PathBuf, FileOrigin, Option<Side>)> = self
-            .index
-            .files()
-            .filter(|(_, f)| f.origin != FileOrigin::Stub && f.resource.is_some())
-            .map(|(_, f)| (f.path.clone(), f.origin, f.side))
-            .collect();
-        for (path, origin, side) in files {
-            if self.side_and_resource(&path).1 != side {
-                self.index_path(&path, origin, None);
+    pub fn reload_convars(&mut self) {
+        self.cfg_convars = cfg_convars(&self.roots, &self.lint_config);
+    }
+
+    /// Prefer the spelling found on disk for manifest-relative paths and configuration matching.
+    pub fn indexed_path(&self, path: PathBuf) -> PathBuf {
+        if let Some(file) = self.index.file_id(&path).and_then(|id| self.index.file(id)) {
+            return file.path.clone();
+        }
+        if is_manifest_file(&path) {
+            if let Some(id) = path.parent().and_then(|root| self.resource_ids.get(&normalize_path(root))) {
+                let manifest = &self.index.resources[*id as usize].manifest_path;
+                if normalize_path(manifest) == normalize_path(&path) {
+                    return manifest.clone();
+                }
             }
         }
+        path
     }
 
     /// Indexes `path`, reading it from disk unless `text` (an open document) is given.

@@ -51,6 +51,14 @@ pub struct FileInput<'a> {
     pub takes_query: Option<TakesQuery<'a>>,
 }
 
+impl FileInput<'_> {
+    fn has_comment_inside(&self, span: Span) -> bool {
+        let comments = &self.chunk.comments;
+        let first = comments.partition_point(|c| c.span.start < span.start);
+        comments.get(first).is_some_and(|c| c.span.end <= span.end)
+    }
+}
+
 /// Tells how many values a call gives, when that is known.
 pub type ValueCount<'a> = &'a dyn Fn(&Expr) -> Option<usize>;
 

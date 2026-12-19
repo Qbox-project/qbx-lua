@@ -295,9 +295,9 @@ pub(crate) fn member_occurrences_bounded(
             continue;
         }
         let closed;
-        let source = if entry.uri == doc.uri {
+        let source = if id == doc.file {
             doc
-        } else if let Some(open) = docs.get(&entry.uri) {
+        } else if let Some(open) = docs.by_path(&entry.path) {
             open
         } else {
             let Some(text) = budget.read(&entry.path) else { continue };
@@ -312,7 +312,7 @@ pub(crate) fn member_occurrences_bounded(
             continue;
         }
         match occurrences_limited(ws, source, target, 20_000 - out.len()) {
-            Some(ranges) => out.extend(ranges.into_iter().map(|range| (entry.uri.clone(), range))),
+            Some(ranges) => out.extend(ranges.into_iter().map(|range| (source.uri.clone(), range))),
             None => budget.skip(&entry.path),
         }
     }
@@ -338,16 +338,16 @@ pub fn member_occurrences(
         if entry.origin == FileOrigin::Stub || !reachable {
             continue;
         }
-        let ranges = match docs.get(&entry.uri) {
-            Some(open) => occurrences_in(ws, open, target)?,
-            None => {
-                let source = read_source(&entry.path).ok()?;
-                let mut closed = Document::new(entry.uri.clone(), entry.path.clone(), 0, source);
-                closed.file = id;
-                occurrences_in(ws, &closed, target)?
-            }
+        let mut closed;
+        let source = if let Some(open) = docs.by_path(&entry.path) {
+            open
+        } else {
+            closed = Document::new(entry.uri.clone(), entry.path.clone(), 0, read_source(&entry.path).ok()?);
+            closed.file = id;
+            &closed
         };
-        out.extend(ranges.into_iter().map(|range| (entry.uri.clone(), range)));
+        let ranges = occurrences_in(ws, source, target)?;
+        out.extend(ranges.into_iter().map(|range| (source.uri.clone(), range)));
     }
     Some(out)
 }

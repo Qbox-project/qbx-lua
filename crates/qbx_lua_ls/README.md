@@ -582,6 +582,10 @@ fails on an error or a warning. `--strict` turns on the `strict` setting, `--lib
 a folder as `library` does, `--rule CODE=LEVEL` sets a rule's level where `qbxlint.toml` leaves it
 out, and `--max-warnings <n>` allows that many warnings.
 
+The check exits with `0` on success and `1` when the diagnostic limits are exceeded.
+If a configuration file cannot be read or parsed, it reports the path and exits with `2`.
+This includes files discovered in subfolders during the check.
+
 Use a resource folder or the server's `resources` folder as the editor workspace. Follow the
 [editor setup instructions](https://github.com/Qbox-project/qbx-editor/blob/main/docs/editors.md)
 to start the server from your editor.
@@ -632,6 +636,9 @@ and custom requests.
   for a `string`.
 - Field references depend on the inferred owner type. Computed keys and fields reached through
   unknown types may not be found; known declarations that cannot be edited safely prevent rename.
+- Rename leaves implicit `self` parameters and keys in `local key in object` unchanged.
+  It rejects local names that would change which declaration a reference reads. A global
+  must have an unambiguous workspace definition visible to the scripts being edited.
 - Formatting applies to whole documents. Range formatting is not implemented.
 - Encrypted scripts cannot be analyzed. Security diagnostics are heuristic checks, not proof
   that an event handler or resource is secure.

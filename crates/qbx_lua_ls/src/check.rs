@@ -117,11 +117,12 @@ pub struct CheckOutcome {
     pub files: usize,
     pub errors: usize,
     pub warnings: usize,
+    pub config_errors: Vec<String>,
 }
 
 impl CheckOutcome {
     pub fn failed(&self, options: &CheckOptions) -> bool {
-        self.errors > 0 || self.warnings > options.max_warnings
+        !self.config_errors.is_empty() || self.errors > 0 || self.warnings > options.max_warnings
     }
 }
 
@@ -164,7 +165,8 @@ pub fn check(options: &CheckOptions) -> CheckOutcome {
     let count = |severity| found.iter().filter(|(_, d)| d.severity == Some(severity)).count();
     let (errors, warnings) = (count(DiagnosticSeverity::ERROR), count(DiagnosticSeverity::WARNING));
     let lines = found.iter().map(|(path, d)| line_of(path, d)).collect();
-    CheckOutcome { lines, files: targets.len(), errors, warnings }
+    // Per-folder configuration is discovered lazily, including while checking individual files.
+    CheckOutcome { lines, files: targets.len(), errors, warnings, config_errors: ws.lint_config.errors() }
 }
 
 fn line_of(path: &Path, d: &Diagnostic) -> String {

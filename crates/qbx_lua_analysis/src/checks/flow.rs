@@ -73,14 +73,8 @@ struct SetField {
 }
 
 impl Flow<'_, '_> {
-    fn has_comment_inside(&self, span: Span) -> bool {
-        let comments = &self.input.chunk.comments;
-        let first = comments.partition_point(|c| c.span.start < span.start);
-        comments.get(first).is_some_and(|c| c.span.end <= span.end)
-    }
-
     fn empty_block(&mut self, block: &Block, region: Span, what: &str) {
-        if block.stmts.is_empty() && !self.has_comment_inside(region) {
+        if block.stmts.is_empty() && !self.input.has_comment_inside(region) {
             self.sink.report(rules::EMPTY_BLOCK, region, format!("empty {what} block"));
         }
     }

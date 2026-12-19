@@ -32,6 +32,8 @@ pub struct Local {
     /// The variable of a numeric `for`, or the first of a generic one, which Lua 5.5 makes
     /// read-only.
     pub loop_control: bool,
+    /// In `local key in object` the binding also names the field being read.
+    pub in_unpack: bool,
     pub func: FuncId,
     pub visible_from: u32,
     pub scope_end: u32,
@@ -220,6 +222,7 @@ impl Resolver {
             kind,
             attrib,
             loop_control: false,
+            in_unpack: false,
             func: self.func(),
             visible_from,
             scope_end,
@@ -306,7 +309,7 @@ impl Resolver {
 
     fn stmt(&mut self, stmt: &Stmt, scope_end: u32) {
         match &stmt.kind {
-            StmtKind::Local { names, exprs, .. } => {
+            StmtKind::Local { names, exprs, in_unpack } => {
                 for expr in exprs {
                     self.expr(expr);
                 }
@@ -319,6 +322,7 @@ impl Resolver {
                         None => Env::Nil,
                     });
                     let id = self.declare(&name.name, LocalKind::Local, attrib, stmt.span.end, scope_end, has_value);
+                    self.out.locals[id as usize].in_unpack = *in_unpack;
                     if let Some(env) = env {
                         self.envs.insert(id, env);
                     }

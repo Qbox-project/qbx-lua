@@ -35,6 +35,15 @@ fn is_multiline(text: &str) -> bool {
     text.contains('\n')
 }
 
+/// Keep an opening index bracket from becoming part of a long-string delimiter.
+fn bracketed(key: &str) -> String {
+    if key.starts_with('[') {
+        format!("[ {key} ]")
+    } else {
+        format!("[{key}]")
+    }
+}
+
 impl Printer<'_> {
     fn indent(&self, level: usize) -> String {
         if self.opts.use_tabs {
@@ -375,7 +384,8 @@ impl Printer<'_> {
             }
             ExprKind::Index { base, index, safe } => {
                 let base = self.expr(base, level, col);
-                format!("{base}{}[{}]", if *safe { "?" } else { "" }, self.expr(index, level, col))
+                let key = bracketed(&self.expr(index, level, col));
+                format!("{base}{}{key}", if *safe { "?" } else { "" })
             }
             ExprKind::Call { callee, args, style, .. } => {
                 let callee = self.expr(callee, level, col);
@@ -502,11 +512,31 @@ impl Printer<'_> {
                 format!("{} = {}", name.text, self.expr(value, level, col + width(&name.text) + 3))
             }
             TableField::Keyed { key, value } => {
-                let key = self.expr(key, level, col + 1);
-                let at = col + width(&key) + 5;
-                format!("[{key}] = {}", self.expr(value, level, at))
+                let key = bracketed(&self.expr(key, level, col + 1));
+                let at = col + width(&key) + 3;
+                format!("{key} = {}", self.expr(value, level, at))
             }
             TableField::SetMember(name) => format!(".{}", name.text),
+        }
+    }
+
+    /// Preserve interior separators without treating statement semicolons as table commas.
+    fn field_separator(&self, field: &TableField) -> &'static str {
+        let end = field_end(field);
+        let mut rest = self.src[end as usize..].trim_start();
+        if rest.starts_with("--") {
+            let first = self.comments.partition_point(|comment| comment.span.start < end);
+            for comment in &self.comments[first..] {
+                if !rest.starts_with("--") {
+                    break;
+                }
+                rest = self.src[comment.span.end as usize..].trim_start();
+            }
+        }
+        if rest.starts_with(';') {
+            ";"
+        } else {
+            ","
         }
     }
 
@@ -520,8 +550,15 @@ impl Printer<'_> {
         let was_expanded = first_start.is_some_and(|start| self.newlines_between(expr.span.start, start) > 0);
         if !has_comments && !was_expanded {
             let saved = self.next;
-            let parts: Vec<String> = fields.iter().map(|f| self.field(f, level)).collect();
-            let flat = format!("{{ {} }}", parts.join(", "));
+            let mut flat = String::from("{ ");
+            for (i, field) in fields.iter().enumerate() {
+                flat.push_str(&self.field(field, level));
+                if i + 1 < fields.len() {
+                    flat.push_str(self.field_separator(field));
+                    flat.push(' ');
+                }
+            }
+            flat.push_str(" }");
             if self.fits(&flat, col) {
                 return flat;
             }
@@ -539,7 +576,13 @@ impl Printer<'_> {
             if prev_end.is_some_and(|end| self.newlines_between(end, start) >= 2) {
                 lines.push(String::new());
             }
-            let separator = if is_last && !had_trailing_separator { "" } else { "," };
+            let separator = if !is_last {
+                self.field_separator(field)
+            } else if had_trailing_separator {
+                ","
+            } else {
+                ""
+            };
             let mut line = format!("{}{}{separator}", self.indent(level + 1), self.field(field, level + 1));
             let end = field_end(field);
             let after_comma = self.src[end as usize..].find([',', ';']).map_or(end, |i| end + i as u32 + 1);

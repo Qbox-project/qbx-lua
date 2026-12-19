@@ -64,6 +64,12 @@ fn run_check(args: &[String]) -> std::process::ExitCode {
         }
     };
     let outcome = check(&options);
+    if !outcome.config_errors.is_empty() {
+        for error in &outcome.config_errors {
+            eprintln!("qbx-lua-ls: {error}");
+        }
+        return std::process::ExitCode::from(2);
+    }
     for line in &outcome.lines {
         println!("{line}");
     }

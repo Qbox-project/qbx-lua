@@ -39,6 +39,24 @@ fn lines(output: &Output) -> Vec<String> {
 }
 
 #[test]
+fn check_rejects_bad_configuration_in_roots_and_subfolders() {
+    let fixture = Fixture::new();
+    for (source, expected) in [("print(1)\n", 0), ("local unused = 1\n", 1)] {
+        fixture.write("app/main.lua", source);
+        for text in ["[rules\nunused-local = 'error'\n", "[rules]\nunused-local = 'typo'\n"] {
+            fixture.write("app/qbxlint.toml", text);
+            for dir in ["app", "."] {
+                let result = fixture.run(&["--max-warnings", "1", dir]);
+                assert_eq!(result.status.code(), Some(2), "{result:?}");
+                assert!(String::from_utf8_lossy(&result.stderr).contains("qbxlint.toml"));
+            }
+        }
+        fixture.write("app/qbxlint.toml", "[rules]\nunused-local = 'error'\n");
+        assert_eq!(fixture.run(&["--max-warnings", "1", "."]).status.code(), Some(expected));
+    }
+}
+
+#[test]
 fn check_reports_what_the_editor_does_with_the_type_rules() {
     let fixture = Fixture::new();
     fixture.write("fxmanifest.lua", "fx_version 'cerulean'\ngame 'gta5'\nclient_script 'client.lua'\n");

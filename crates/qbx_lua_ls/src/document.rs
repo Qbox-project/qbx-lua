@@ -16,6 +16,8 @@ pub struct Document {
     pub chunk: Chunk,
     pub resolution: Resolution,
     pub file: FileId,
+    /// Kept open after its workspace folder was removed. Local edits still belong to the client.
+    pub(crate) detached: bool,
 }
 
 impl Document {
@@ -23,7 +25,7 @@ impl Document {
         let lines = LineIndex::new(&text);
         let chunk = parse(&text);
         let resolution = resolve(&chunk);
-        Self { uri, path, version, text, lines, chunk, resolution, file: 0 }
+        Self { uri, path, version, text, lines, chunk, resolution, file: 0, detached: false }
     }
 
     pub fn apply_changes(&mut self, version: i32, changes: Vec<TextDocumentContentChangeEvent>) {

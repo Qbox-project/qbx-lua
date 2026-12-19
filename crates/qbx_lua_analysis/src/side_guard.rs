@@ -32,7 +32,19 @@ impl SideRegions {
     pub fn of_chunk(chunk: &Chunk) -> Self {
         let mut flags = Flags { names: Names::new(chunk) };
         flags.visit_block(&chunk.block);
-        let mut finder = Finder { names: flags.names, regions: Vec::new() };
+        Self::find(chunk, flags.names)
+    }
+
+    /// Automatic edits require a direct test of the runtime function. A library field,
+    /// a variable named like a flag or a possibly false branch value is insufficient.
+    pub(crate) fn runtime_guards(chunk: &Chunk, resolution: &Resolution) -> Self {
+        let mut names = Names::new(chunk);
+        names.runtime_only = Some(resolution);
+        Self::find(chunk, names)
+    }
+
+    fn find(chunk: &Chunk, names: Names<'_>) -> Self {
+        let mut finder = Finder { names, regions: Vec::new() };
         finder.visit_block(&chunk.block);
         Self { regions: finder.regions }
     }
@@ -63,10 +75,12 @@ pub(crate) fn other(side: Side) -> Side {
     }
 }
 
-fn is_duplicity_call(expr: &Expr) -> bool {
+fn is_duplicity_call(expr: &Expr, resolution: Option<&Resolution>) -> bool {
     match &expr.unparen().kind {
         ExprKind::Call { callee, args, .. } => {
-            args.is_empty() && matches!(&callee.kind, ExprKind::Name(name) if name.text == "IsDuplicityVersion")
+            args.is_empty()
+                && matches!(&callee.kind, ExprKind::Name(name) if name.text == "IsDuplicityVersion"
+                && resolution.is_none_or(|r| matches!(r.resolve_at(name.span.start), Some(Resolved::Global(_)))))
         }
         _ => false,
     }
@@ -145,8 +159,13 @@ fn is_context_value(value: &Expr, names: &Names) -> bool {
 /// The side on which `cond` is true, and whether it is false everywhere on the other side.
 fn side_when_true(cond: &Expr, names: &Names) -> Option<(Side, bool)> {
     let cond = cond.unparen();
-    if is_duplicity_call(cond) {
+    if is_duplicity_call(cond, names.runtime_only) {
         return Some((Side::Server, true));
+    }
+    if names.runtime_only.is_some()
+        && !matches!(cond.kind, ExprKind::Unary { op: UnOp::Not, .. } | ExprKind::Binary { op: BinOp::And, .. })
+    {
+        return None;
     }
     match &cond.kind {
         ExprKind::Name(name) => {
@@ -176,6 +195,9 @@ fn side_when_true(cond: &Expr, names: &Names) -> Option<(Side, bool)> {
 /// The side that runs the `B` of `cond and A or B`, given its `cond and A`: the one where `cond` is
 /// false, when it is false everywhere on that side and `A` is not written as `nil` or `false`.
 fn fallback_side(lhs: &Expr, names: &Names) -> Option<Side> {
+    if names.runtime_only.is_some() {
+        return None;
+    }
     let ExprKind::Binary { op: BinOp::And, lhs: cond, rhs: then, .. } = &lhs.unparen().kind else { return None };
     if matches!(then.unparen().kind, ExprKind::Nil | ExprKind::False) {
         return None;
@@ -189,6 +211,7 @@ fn fallback_side(lhs: &Expr, names: &Names) -> Option<Side> {
 /// Names such as `local isServer = IsDuplicityVersion()`, and those that hold the name of the side,
 /// as `local context = IsDuplicityVersion() and 'server' or 'client'` does.
 struct Names<'a> {
+    runtime_only: Option<&'a Resolution>,
     flags: FxHashMap<SmolStr, Side>,
     contexts: FxHashSet<SmolStr>,
     libraries: Libraries<'a>,
@@ -197,6 +220,7 @@ struct Names<'a> {
 impl<'a> Names<'a> {
     fn new(chunk: &'a Chunk) -> Self {
         Self {
+            runtime_only: None,
             flags: FxHashMap::default(),
             contexts: FxHashSet::default(),
             libraries: Libraries { chunk, resolution: OnceCell::new() },
@@ -251,6 +275,9 @@ impl Finder<'_> {
     /// Puts the libraries that `cond` tests for, as the `os` of `if os then`, on the side that has
     /// them, since testing for one reads nil on the other side.
     fn tested_libraries(&mut self, cond: &Expr) {
+        if self.names.runtime_only.is_some() {
+            return;
+        }
         match &cond.unparen().kind {
             ExprKind::Name(name) => self.regions.extend(self.names.libraries.side(name).map(|side| (name.span, side))),
             ExprKind::Unary { op: UnOp::Not, expr } => self.tested_libraries(expr),

@@ -4,6 +4,15 @@ Start `qbx-lua-ls` without arguments and communicate over stdio. Give the server
 workspace folders through `workspaceFolders` or `rootUri`. It uses UTF-16 positions and accepts
 incremental document changes.
 
+Send `workspace/didChangeWorkspaceFolders` when roots change. The server rescans the
+remaining and added folders and reapplies unsaved text. Changing `library` still requires
+a restart.
+
+For versioned Rename and Quick Fix edits, advertise `workspace.workspaceEdit.documentChanges`.
+Open buffers keep their client URI and document version. Clients without this capability
+receive `WorkspaceEdit.changes`. Preserve `Diagnostic.data` in code action requests so the
+server can check the version that produced each fix or suppression.
+
 ## Settings
 
 `initializationOptions` must contain the settings object directly, without a `qbxLua` wrapper.
@@ -71,10 +80,11 @@ added to the new line counts as empty. Editors such as VS Code run it only with
 Files matching the config's `exclude` patterns are never indexed or diagnosed, even while they are
 open. Files matching `ignore_diagnostics` are indexed like any other file, so definitions, hover
 and completion still reach their symbols, but the server publishes no diagnostics for them.
-`ignore_diagnostics` and `imports` changes apply once the client reports the saved config file; a
-resource outside the workspace that only `imports` names is indexed on the next `qbx/reindex` or
-restart. Configured imports also count for definitions, hover and completion. Files added to
-or removed from `exclude` leave or enter the index on the next `qbx/reindex` or restart.
+When the client reports a changed configuration file, the server rescans the workspace
+and applies the new `exclude`, `ignore_diagnostics` and `imports` settings. Configured
+imports also count for definitions, hover and completion. A manifest created or removed
+on disk triggers a rescan of resource membership. Changes to `.cfg` files refresh the
+indexed console variables.
 
 ## Client capabilities and file changes
 
@@ -157,7 +167,8 @@ or polling loop.
 
 If a client cannot provide file-watch notifications, open-document changes still work. After
 external changes to files, manifests or dependencies, send `qbx/reindex` with `null` parameters,
-or restart the server. Restart after changing workspace folders or library locations.
+or restart the server. Clients that cannot send workspace folder changes must restart
+the server with the updated roots.
 
 ## Custom requests
 

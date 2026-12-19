@@ -45,6 +45,14 @@ use crate::workspace::Workspace;
 
 pub const SOURCE: &str = "qbx-lint";
 
+/// Even the action to disable a rule inserts text at a line of this document version.
+#[derive(Serialize, Deserialize)]
+pub struct ActionData {
+    pub version: i32,
+    #[serde(flatten)]
+    pub fix: Option<FixData>,
+}
+
 /// Carried in `Diagnostic.data` so code actions can offer the fix without re-running the linter.
 #[derive(Serialize, Deserialize)]
 pub struct FixData {
@@ -352,7 +360,7 @@ pub(crate) fn diagnostics_with_support(
                         Tag::Deprecated => DiagnosticTag::DEPRECATED,
                     }]
                 }),
-                data: fix.and_then(|f| serde_json::to_value(f).ok()),
+                data: serde_json::to_value(ActionData { version: doc.version, fix }).ok(),
                 ..Diagnostic::default()
             }
         })

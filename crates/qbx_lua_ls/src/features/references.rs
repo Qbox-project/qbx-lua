@@ -1,17 +1,18 @@
 use std::collections::HashMap;
 
 use lsp_types::{
-    DocumentHighlight, DocumentHighlightKind, Location, Position, PrepareRenameResponse, TextEdit, Url, WorkspaceEdit,
+    DocumentHighlight, DocumentHighlightKind, Location, Position, PrepareRenameResponse, Range, TextEdit, Url,
+    WorkspaceEdit,
 };
 use qbx_lua_analysis::project::read_source;
-use qbx_lua_analysis::scope::{resolve, GlobalRefKind, Resolved};
+use qbx_lua_analysis::scope::{resolve, GlobalRefKind, LocalId, Resolved};
 use qbx_lua_syntax::{parse, LineIndex, Span};
 
 use super::assistant::{InspectionBudget, InspectionPositions};
 use super::definition::event_references;
-use super::member_refs::{in_document, is_renamable, member_occurrences, member_target};
+use super::member_refs::{in_document, is_renamable, member_occurrences, member_target, MemberTarget};
 use crate::document::Document;
-use crate::index::FileOrigin;
+use crate::index::{FileId, FileOrigin};
 use crate::indexer::span_to_range;
 use crate::server::Documents;
 use crate::workspace::Workspace;
@@ -67,7 +68,7 @@ fn global_occurrences_inner(
             budget.as_deref_mut().unwrap().result_limit = true;
             break;
         }
-        if let Some(open) = (budget.is_some() && entry.uri == doc.uri).then_some(doc).or_else(|| docs.get(&entry.uri)) {
+        if let Some(open) = (id == doc.file).then_some(doc).or_else(|| docs.by_path(&entry.path)) {
             if budget.as_deref_mut().is_some_and(|budget| !budget.claim(&entry.path, open.text.len())) {
                 continue;
             }
@@ -80,7 +81,7 @@ fn global_occurrences_inner(
                 let range = positions
                     .as_ref()
                     .map_or_else(|| open.range(global.span), |positions| positions.range(global.span));
-                out.push((entry.uri.clone(), range, global.kind != GlobalRefKind::Read));
+                out.push((open.uri.clone(), range, global.kind != GlobalRefKind::Read));
             }
             continue;
         }
@@ -215,25 +216,173 @@ pub fn highlights(ws: &Workspace, doc: &Document, position: Position) -> Vec<Doc
         .collect()
 }
 
-pub fn prepare_rename(ws: &Workspace, doc: &Document, position: Position) -> Option<PrepareRenameResponse> {
+enum RenameTarget<'a> {
+    Local(LocalId),
+    Global { name: &'a str, owner: FileId, closed: Option<Box<Document>> },
+    Member(MemberTarget),
+}
+
+fn runtime_name(name: &str) -> bool {
+    name == "_ENV" || qbx_lua_analysis::env::builtins().get(name).is_some() || qbx_fivem_data::native(name).is_some()
+}
+
+/// Both rename requests must enforce the same restrictions. A client can skip preparation.
+fn rename_target<'a>(
+    ws: &Workspace,
+    docs: &Documents,
+    doc: &'a Document,
+    position: Position,
+) -> Option<(RenameTarget<'a>, Range)> {
     let offset = doc.offset(position);
     let Some((resolved, span)) = doc.resolution.resolved_at_offset(offset) else {
-        let target = member_target(ws, doc, offset).filter(|t| is_renamable(ws, t))?;
-        let here = in_document(ws, doc, &target).into_iter().find(|r| r.start <= position && position <= r.end)?;
-        return Some(PrepareRenameResponse::Range(here));
-    };
-    if span.is_empty() {
-        return None;
-    }
-    if let Resolved::Global(index) = resolved {
-        let name = &doc.resolution.globals[index as usize].name;
-        let is_runtime =
-            qbx_lua_analysis::env::builtins().get(name).is_some() || qbx_fivem_data::native(name).is_some();
-        if is_runtime {
+        if ws.index.file(doc.file)?.origin != FileOrigin::Workspace {
             return None;
         }
+        let target = member_target(ws, doc, offset).filter(|t| is_renamable(ws, t))?;
+        let here = in_document(ws, doc, &target).into_iter().find(|r| r.start <= position && position <= r.end)?;
+        return Some((RenameTarget::Member(target), here));
+    };
+    let target = match resolved {
+        Resolved::Local(id) => {
+            let local = doc.resolution.local(id);
+            if local.decl.is_empty() || local.in_unpack || local.name == "_ENV" {
+                return None;
+            }
+            RenameTarget::Local(id)
+        }
+        Resolved::Global(index) => {
+            let name = doc.resolution.globals[index as usize].name.as_str();
+            let definitions = ws.index.globals_named(name, doc.file);
+            let owner = definitions.first()?.0;
+            let entry = ws.index.file(owner)?;
+            if runtime_name(name)
+                || entry.origin != FileOrigin::Workspace
+                || ws.index.file(doc.file)?.origin != FileOrigin::Workspace
+                || definitions.iter().any(|(file, _)| *file != owner)
+            {
+                return None;
+            }
+            // A closed declaration can change before its watch event arrives. Check the same
+            // snapshot we will edit. A field such as _G.name also defines a global in the index
+            // but has no corresponding identifier in the list of global references.
+            let open = docs.by_path(&entry.path);
+            let closed = if open.is_none() {
+                Some(Box::new(Document::new(entry.uri.clone(), entry.path.clone(), 0, read_source(&entry.path).ok()?)))
+            } else {
+                None
+            };
+            let source = open.or(closed.as_deref())?;
+            for (_, symbol) in definitions {
+                let Resolved::Global(index) = source.resolution.resolve_at(source.offset(symbol.range.start))? else {
+                    return None;
+                };
+                let reference = &source.resolution.globals[index as usize];
+                if !reference.is_definition() || reference.name != name || source.range(reference.span) != symbol.range
+                {
+                    return None;
+                }
+            }
+            RenameTarget::Global { name, owner, closed }
+        }
+    };
+    Some((target, doc.range(span)))
+}
+
+pub fn prepare_rename(
+    ws: &Workspace,
+    docs: &Documents,
+    doc: &Document,
+    position: Position,
+) -> Option<PrepareRenameResponse> {
+    let (_, range) = rename_target(ws, docs, doc, position)?;
+    Some(PrepareRenameResponse::Range(range))
+}
+
+/// Re-resolve the candidate to catch capture in either direction, including inside closures.
+/// Replacing identifiers preserves declaration order, so the local IDs must stay the same.
+fn rename_local(doc: &Document, id: LocalId, new_name: &str) -> Option<Vec<TextEdit>> {
+    if new_name == "_ENV" {
+        return None;
     }
-    Some(PrepareRenameResponse::Range(doc.range(span)))
+    let local = doc.resolution.local(id);
+    let mut spans = vec![local.decl];
+    spans.extend(local.refs.iter().map(|reference| reference.span));
+    spans.sort_unstable_by_key(|span| span.start);
+    spans.dedup();
+    let mut candidate = String::with_capacity(doc.text.len());
+    let mut offsets = Vec::with_capacity(spans.len());
+    let mut previous = 0;
+    for span in &spans {
+        candidate.push_str(&doc.text[previous..span.start as usize]);
+        offsets.push(candidate.len() as u32);
+        candidate.push_str(new_name);
+        previous = span.end as usize;
+    }
+    candidate.push_str(&doc.text[previous..]);
+    let chunk = parse(&candidate);
+    if !chunk.errors.is_empty() {
+        return None;
+    }
+    let after = resolve(&chunk);
+    if offsets.into_iter().any(|start| after.resolve_at(start) != Some(Resolved::Local(id)))
+        || after.local(id).refs.len() != local.refs.len()
+    {
+        return None;
+    }
+    Some(spans.into_iter().map(|span| TextEdit::new(doc.range(span), new_name.to_owned())).collect())
+}
+
+/// A shared declaration can reach both sides. A client-only declaration must never rename a
+/// same-spelled server global. Abort if any use could refer to more than one declaration.
+fn rename_global(
+    ws: &Workspace,
+    docs: &Documents,
+    owner: FileId,
+    closed_owner: Option<&Document>,
+    name: &str,
+    new_name: &str,
+) -> Option<HashMap<Url, Vec<TextEdit>>> {
+    if runtime_name(new_name) {
+        return None;
+    }
+    let mut changes = HashMap::new();
+    for (id, entry) in ws.index.files() {
+        if entry.origin != FileOrigin::Workspace || !ws.index.is_visible(id, owner) {
+            continue;
+        }
+        let closed;
+        let doc = if let Some(open) = docs.by_path(&entry.path).or_else(|| closed_owner.filter(|_| id == owner)) {
+            open
+        } else {
+            let source = read_source(&entry.path).ok()?;
+            if !source.contains(name) && !source.contains(new_name) {
+                continue;
+            }
+            closed = Document::new(entry.uri.clone(), entry.path.clone(), 0, source);
+            &closed
+        };
+        let globals = &doc.resolution.globals;
+        let definitions = ws.index.globals_named(name, id);
+        if !definitions.iter().any(|(file, _)| *file == owner) {
+            continue;
+        }
+        if name != new_name && globals.iter().any(|g| g.name == new_name) {
+            return None;
+        }
+        let mut edits = Vec::new();
+        for global in globals.iter().filter(|g| g.name == name) {
+            if definitions.iter().any(|(file, _)| *file != owner)
+                || doc.resolution.lookup_local_at(new_name, global.span.start).is_some()
+            {
+                return None;
+            }
+            edits.push(TextEdit::new(doc.range(global.span), new_name.to_owned()));
+        }
+        if !edits.is_empty() {
+            changes.insert(doc.uri.clone(), edits);
+        }
+    }
+    (!changes.is_empty()).then_some(changes)
 }
 
 pub fn rename(
@@ -249,20 +398,23 @@ pub fn rename(
     if !valid {
         return None;
     }
-    let offset = doc.offset(position);
-    let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
-    if let Some(occurrences) = local_occurrences(doc, offset) {
-        let edits = occurrences.into_iter().map(|o| TextEdit::new(doc.range(o.span), new_name.to_string())).collect();
-        changes.insert(doc.uri.clone(), edits);
-    } else if let Some(name) = global_name_at(doc, offset) {
-        for (uri, range, _) in global_occurrences(ws, docs, doc, name) {
-            changes.entry(uri).or_default().push(TextEdit::new(range, new_name.to_string()));
+    let (target, _) = rename_target(ws, docs, doc, position)?;
+    let changes = match target {
+        RenameTarget::Local(id) => HashMap::from([(doc.uri.clone(), rename_local(doc, id, new_name)?)]),
+        RenameTarget::Global { name, owner, closed } => {
+            rename_global(ws, docs, owner, closed.as_deref(), name, new_name)?
         }
-    } else {
-        let target = member_target(ws, doc, offset).filter(|t| is_renamable(ws, t))?;
-        for (uri, range) in member_occurrences(ws, docs, doc, &target)? {
-            changes.entry(uri).or_default().push(TextEdit::new(range, new_name.to_string()));
+        RenameTarget::Member(target) => {
+            let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+            for (uri, range) in member_occurrences(ws, docs, doc, &target)? {
+                let file = ws.index.file_id(&uri.to_file_path().ok()?)?;
+                if ws.index.file(file)?.origin != FileOrigin::Workspace {
+                    return None;
+                }
+                changes.entry(uri).or_default().push(TextEdit::new(range, new_name.to_string()));
+            }
+            changes
         }
-    }
-    Some(WorkspaceEdit { changes: Some(changes), ..WorkspaceEdit::default() })
+    };
+    Some(docs.edit(changes))
 }

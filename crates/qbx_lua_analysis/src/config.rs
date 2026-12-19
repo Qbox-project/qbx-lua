@@ -233,6 +233,16 @@ impl Config {
         Self { discovery: Some(discovery), ..Self::default() }
     }
 
+    /// Explore configured imports without making unrelated siblings part of this run's
+    /// diagnostics. A matching loader is read again with the real configuration.
+    pub(crate) fn for_loader_search(&self) -> Self {
+        Self {
+            fixed: self.fixed.clone(),
+            discovery: self.discovery.as_ref().map(|_| Discovery::default()),
+            ..Self::default()
+        }
+    }
+
     /// The configuration files that discovery could not read so far, and went on without.
     pub fn errors(&self) -> Vec<String> {
         let Some(discovery) = &self.discovery else { return Vec::new() };

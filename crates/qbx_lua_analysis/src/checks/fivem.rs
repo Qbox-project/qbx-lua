@@ -9,6 +9,7 @@ use crate::diagnostic::{Fix, TextEdit};
 use crate::env::builtins;
 use crate::rules;
 use crate::scope::Resolved;
+use crate::side_guard::SideRegions;
 
 const CITIZEN_ALIASES: &[&str] = &["Wait", "CreateThread", "SetTimeout", "ClearTimeout"];
 pub(super) const DEFERRING_CALLS: &[&str] =
@@ -39,6 +40,7 @@ pub(super) fn check(input: &FileInput, sink: &mut Sink) {
         immediate: FxHashSet::default(),
         reported_inner: FxHashSet::default(),
         hash_literal_forbidden: FxHashSet::default(),
+        regions: std::cell::OnceCell::new(),
         uses_ox_lib_cache,
     };
     checker.visit_block(&input.chunk.block);
@@ -61,6 +63,7 @@ struct FiveM<'a, 'b> {
     reported_inner: FxHashSet<u32>,
     /// Calls used as statements or unparenthesized prefix expressions cannot become literals.
     hash_literal_forbidden: FxHashSet<Span>,
+    regions: std::cell::OnceCell<SideRegions>,
     uses_ox_lib_cache: bool,
 }
 
@@ -107,13 +110,30 @@ impl FiveM<'_, '_> {
             || builtins().get(root).is_some_and(|_| !matches!(root, "exports" | "promise" | "coroutine"))
     }
 
+    fn runtime_binding(&self, name: &str, at: u32) -> bool {
+        self.input.resolution.lookup_local_at(name, at).is_none()
+            && !self.input.config.globals.iter().any(|global| global == name)
+            && !self.user_defined(name)
+    }
+
     fn check_citizen_prefix(&mut self, expr: &Expr) {
-        let ExprKind::Field { base, name, .. } = &expr.kind else { return };
+        let ExprKind::Field { base, name, safe: false } = &expr.kind else { return };
         let ExprKind::Name(root) = &base.kind else { return };
         if root.text != "Citizen" || !self.is_global(root) || !CITIZEN_ALIASES.contains(&name.text.as_str()) {
             return;
         }
-        if self.input.resolution.lookup_local_at(&name.text, expr.span.start).is_some() {
+        // A write to the field can make it differ from the alias for every subsequent read.
+        if !self.runtime_binding("Citizen", expr.span.start)
+            || !self.runtime_binding(&name.text, expr.span.start)
+            || self
+                .input
+                .summary
+                .global_field_defs
+                .iter()
+                .any(|(table, field)| table == "Citizen" && *field == name.text)
+            || self.input.resource.is_some_and(|r| r.env.defines_field("Citizen", &name.text))
+            || self.input.has_comment_inside(expr.span)
+        {
             return;
         }
         let fix = Fix {
@@ -136,7 +156,11 @@ impl FiveM<'_, '_> {
             return;
         }
         match (path.as_str(), args) {
-            ("GetHashKey", [arg]) if !self.hash_literal_forbidden.contains(&expr.span) => {
+            ("GetHashKey", [arg])
+                if !self.hash_literal_forbidden.contains(&expr.span)
+                    && !self.input.has_comment_inside(expr.span)
+                    && self.runtime_binding("GetHashKey", expr.span.start) =>
+            {
                 if let Some(value) = arg.as_string().filter(|v| !v.is_empty() && !v.contains(['`', '\n', '\r', '\\'])) {
                     let fix = Fix {
                         title: "Convert to a compile-time hash literal".into(),
@@ -153,6 +177,30 @@ impl FiveM<'_, '_> {
                 }
             }
             ("GetPlayerPed", [arg]) if is_minus_one(arg) => {
+                let client = match self.input.side {
+                    Some(Side::Server) => false,
+                    Some(Side::Client) => {
+                        self.regions
+                            .get_or_init(|| SideRegions::of(self.input.source, self.input.chunk))
+                            .side_at(expr.span.start)
+                            != Some(Side::Server)
+                    }
+                    Some(Side::Shared) | None => {
+                        self.runtime_binding("IsDuplicityVersion", expr.span.start)
+                            && self
+                                .regions
+                                .get_or_init(|| SideRegions::runtime_guards(self.input.chunk, self.input.resolution))
+                                .side_at(expr.span.start)
+                                == Some(Side::Client)
+                    }
+                };
+                if !client
+                    || !self.runtime_binding("GetPlayerPed", expr.span.start)
+                    || !self.runtime_binding("PlayerPedId", expr.span.start)
+                    || self.input.has_comment_inside(expr.span)
+                {
+                    return;
+                }
                 let fix = Fix {
                     title: "Replace with PlayerPedId()".into(),
                     edits: vec![TextEdit { span: expr.span, new_text: "PlayerPedId()".into() }],

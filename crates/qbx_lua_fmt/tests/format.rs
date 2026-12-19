@@ -47,6 +47,22 @@ fn tables_stay_expanded_or_collapse_by_width() {
 }
 
 #[test]
+fn table_semicolons_and_long_string_keys_round_trip() {
+    for (source, expected) in [
+        ("print({1;2;3;})", "print({ 1; 2; 3 })\n"),
+        ("local t={a=1;b=2,c=3}", "local t = { a = 1; b = 2, c = 3 }\n"),
+        ("local t={\na=1; -- keep\nb=2\n}", "local t = {\n    a = 1; -- keep\n    b = 2\n}\n"),
+        ("print({1 --note\n; 2 ;3;})", "print({\n    1; --note\n    2;\n    3,\n})\n"),
+        ("print(t[ [[key]] ])", "print(t[ [[key]] ])\n"),
+        ("local f={ [ [=[key]=] ]=1 }", "local f = { [ [=[key]=] ] = 1 }\n"),
+    ] {
+        let formatted = fmt(source);
+        assert_eq!(formatted, expected);
+        assert_eq!(fmt(&formatted), formatted);
+    }
+}
+
+#[test]
 fn long_conditions_break_at_logical_operators() {
     let source = "if playerIsCloseEnoughToTheMarker and playerHasTheRequiredItemInInventory and notCurrentlyBusyDoingSomethingElse or forceOverride then\nend\n";
     let out = fmt(source);

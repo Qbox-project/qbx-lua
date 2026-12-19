@@ -1726,5 +1726,9 @@ positions; a standalone `GetHashKey('adder')` call cannot become a bare hash sta
 changes what the code does, such as calling a native through `Citizen.InvokeNative`, is only
 offered in the editor.
 
+Automatic fixes keep comments inside calls. The linter only replaces `GetPlayerPed(-1)`
+with `PlayerPedId()` in client code where both names still refer to runtime functions.
+It leaves `Citizen` aliases alone when a script overrides the field or the shorter name.
+
 Editing commands can process several files before encountering an error; they are not a
 transaction over the entire input. Review the resulting diff.

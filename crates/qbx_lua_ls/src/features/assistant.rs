@@ -261,7 +261,7 @@ pub fn symbol_references(ws: &Workspace, docs: &Documents, params: ReferencesPar
     }
     let mut budget = InspectionBudget::new(&ws.roots);
     let owned;
-    let doc = if let Some(doc) = docs.get(&entry.uri) {
+    let doc = if let Some(doc) = docs.by_path(&entry.path) {
         doc
     } else {
         owned = {
@@ -456,7 +456,7 @@ pub fn diagnostic_snapshot(
     for (uri, (path, id)) in targets.into_iter().take(MAX_FILES) {
         let resource = id.and_then(|id| ws.index.file(id)).and_then(|file| file.resource);
         let owned;
-        let doc = if let Some(doc) = docs.get(&uri) {
+        let doc = if let Some(doc) = docs.by_path(&path) {
             doc
         } else {
             let text = match budget.read(&path) {
