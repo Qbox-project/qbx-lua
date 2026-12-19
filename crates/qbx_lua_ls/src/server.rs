@@ -20,7 +20,7 @@ use crate::features::{
     semantic_tokens, signature, symbols,
 };
 use crate::index::{normalize_path, Changes, FileOrigin};
-use crate::workspace::{uri_to_path, Workspace, MAX_INDEX_PASSES};
+use crate::workspace::{uri_to_path, ScanStats, Workspace, MAX_INDEX_PASSES};
 
 pub type Documents = FxHashMap<Url, Document>;
 
@@ -58,8 +58,15 @@ pub struct HoverSettings {
 
 #[derive(Debug, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
+pub struct WorkspaceSettings {
+    pub ignore_dir: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub library: Vec<String>,
+    pub workspace: WorkspaceSettings,
     pub diagnostics: DiagnosticSettings,
     pub inlay_hints: ToggleSettings,
     pub semantic_tokens: ToggleSettings,
@@ -243,6 +250,7 @@ impl Server {
         let mut ws = Workspace::default();
         ws.roots = workspace_roots(&params);
         ws.library = settings.library.iter().map(PathBuf::from).collect();
+        ws.ignore_dir.clone_from(&settings.workspace.ignore_dir);
         ws.strict_setting = settings.diagnostics.strict;
         let snippet_support = params
             .capabilities
@@ -300,6 +308,26 @@ impl Server {
         ));
         self.log_config_notes();
         self.register_watchers();
+    }
+
+    fn reindex(&mut self) -> ScanStats {
+        qbx_lua_analysis::startup::clear_cache();
+        let stats = self.ws.scan();
+        // File IDs start over, and the scan indexed every file against the others.
+        self.pending.clear();
+        self.log_config_notes();
+        self.dirty.extend(self.docs.keys().cloned());
+        // Restore unsaved text before any request or closed-file diagnostic can see the
+        // rebuilt index. A second pass settles types shared between open documents.
+        self.flush_index();
+        self.ws.link_imports();
+        self.dirty.extend(self.docs.keys().cloned());
+        self.flush_index();
+        self.stale_resources.clear();
+        self.stale_files.clear();
+        self.workspace_pass = None;
+        self.workspace_stale = true;
+        stats
     }
 
     fn log(&self, message: String) {
@@ -728,8 +756,13 @@ impl Server {
                 if let Ok(settings) = serde_json::from_value::<Settings>(section) {
                     self.ws.strict_setting = settings.diagnostics.strict;
                     self.settings = settings;
-                    self.workspace_stale = true;
-                    self.dirty.extend(self.docs.keys().cloned());
+                    if self.ws.ignore_dir != self.settings.workspace.ignore_dir {
+                        self.ws.ignore_dir.clone_from(&self.settings.workspace.ignore_dir);
+                        self.reindex();
+                    } else {
+                        self.workspace_stale = true;
+                        self.dirty.extend(self.docs.keys().cloned());
+                    }
                 }
             }
             _ => {}
@@ -804,9 +837,7 @@ impl Server {
             }
         }
         if config_changed {
-            if let Some(root) = self.ws.roots.first() {
-                self.ws.lint_config = qbx_lua_analysis::Config::discover(root);
-            }
+            self.ws.reload_config();
             self.ws.resync_sides();
             self.log_config_notes();
         }
@@ -1064,22 +1095,7 @@ impl Server {
                 reply(crate::features::assistant::symbol_references(&self.ws, &self.docs, params(raw)?)?)
             }
             "qbx/reindex" => {
-                qbx_lua_analysis::startup::clear_cache();
-                let stats = self.ws.scan();
-                // File IDs start over, and the scan indexed every file against the others.
-                self.pending.clear();
-                self.log_config_notes();
-                self.dirty.extend(self.docs.keys().cloned());
-                // Restore unsaved text before any request or closed-file diagnostic can see the
-                // rebuilt index. A second pass settles types shared between open documents.
-                self.flush_index();
-                self.ws.link_imports();
-                self.dirty.extend(self.docs.keys().cloned());
-                self.flush_index();
-                self.stale_resources.clear();
-                self.stale_files.clear();
-                self.workspace_pass = None;
-                self.workspace_stale = true;
+                let stats = self.reindex();
                 Ok(json!({ "files": stats.files, "resources": stats.resources, "millis": stats.millis as u64 }))
             }
             "qbx/fileInfo" => {

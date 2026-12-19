@@ -166,6 +166,9 @@ pub struct Config {
     /// What applies to every path when nothing is discovered: no file, or the one read.
     fixed: Chain,
     discovery: Option<Discovery>,
+    /// Editor exclusions apply in every workspace root, even below a nested root = true.
+    workspace_excludes: Option<(Vec<PathBuf>, GlobSet)>,
+    workspace_notes: Vec<String>,
     /// Levels from the command line, which take the place of those the `[rules]` tables give, and
     /// apply where none gives one.
     rules: BTreeMap<String, Level>,
@@ -193,6 +196,10 @@ const DEFAULT_EXCLUDES: &[&str] = &["**/node_modules/**", "**/.git/**", "**/[[]b
 fn default_excludes() -> &'static GlobSet {
     static EXCLUDES: OnceLock<GlobSet> = OnceLock::new();
     EXCLUDES.get_or_init(|| build_globset(DEFAULT_EXCLUDES.iter().copied()).expect("default exclusions are valid"))
+}
+
+fn matches_path_or_parent(set: &GlobSet, relative: &Path) -> bool {
+    relative.ancestors().any(|path| !path.as_os_str().is_empty() && set.is_match(path))
 }
 
 impl Config {
@@ -238,7 +245,7 @@ impl Config {
             Some(discovery) => discovery.fallbacks(),
             None => self.fixed.to_vec(),
         };
-        layers.iter().flat_map(|layer| layer.notes.iter().cloned()).collect()
+        layers.iter().flat_map(|layer| layer.notes.iter()).chain(&self.workspace_notes).cloned().collect()
     }
 
     /// The layers that apply to `path`, outermost first.
@@ -258,16 +265,58 @@ impl Config {
         self.rules.insert(code.to_string(), level);
     }
 
-    pub fn is_excluded(&self, path: &Path) -> bool {
-        let excluded =
-            |relative: &Path, set: &GlobSet| relative.ancestors().any(|p| !p.as_os_str().is_empty() && set.is_match(p));
-        let layers = self.layers(path);
-        excluded(outermost_relative(&layers, path), default_excludes())
-            || layers.iter().any(|layer| excluded(layer.relative(path), &layer.exclude))
+    /// Match bare file and folder names anywhere, and paths relative to each workspace root.
+    /// Square brackets are literal in FiveM category names such as [dev].
+    pub fn set_workspace_excludes(&mut self, roots: &[PathBuf], patterns: &[String]) {
+        self.workspace_excludes = None;
+        self.workspace_notes.clear();
+        if patterns.is_empty() || roots.is_empty() {
+            return;
+        }
+        let mut builder = GlobSetBuilder::new();
+        for pattern in patterns {
+            let path = pattern.trim().trim_end_matches('/');
+            let anchored = path.contains('/');
+            let path = path.trim_start_matches("./").trim_start_matches('/');
+            if path.is_empty() {
+                continue;
+            }
+            let path = path.replace('[', r"\[").replace(']', r"\]");
+            let glob = if anchored { path } else { format!("**/{path}") };
+            match globset::GlobBuilder::new(&glob).literal_separator(true).backslash_escape(true).build() {
+                Ok(glob) => {
+                    builder.add(glob);
+                }
+                Err(e) => self.workspace_notes.push(format!("skipped workspace.ignoreDir pattern '{pattern}': {e}")),
+            }
+        }
+        match builder.build() {
+            Ok(set) => self.workspace_excludes = Some((roots.to_vec(), set)),
+            Err(e) => self.workspace_notes.push(format!("skipped workspace.ignoreDir: {e}")),
+        }
     }
 
-    /// A directory walk has already checked the entry's parent directories, so only the entry is matched.
+    /// Check editor patterns without discovering project configuration in an excluded folder.
+    pub fn workspace_excludes(&self, path: &Path) -> bool {
+        let Some((roots, set)) = &self.workspace_excludes else { return false };
+        roots.iter().any(|root| path.strip_prefix(root).is_ok_and(|relative| matches_path_or_parent(set, relative)))
+    }
+
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        if self.workspace_excludes(path) {
+            return true;
+        }
+        let layers = self.layers(path);
+        matches_path_or_parent(default_excludes(), outermost_relative(&layers, path))
+            || layers.iter().any(|layer| matches_path_or_parent(&layer.exclude, layer.relative(path)))
+    }
+
+    /// The walk checks project exclusions on each entry. Editor exclusions also apply to
+    /// ancestors when a dependency or library starts a separate walk inside an ignored folder.
     pub(crate) fn excludes_entry(&self, path: &Path) -> bool {
+        if self.workspace_excludes(path) {
+            return true;
+        }
         let layers = self.layers(path);
         default_excludes().is_match(outermost_relative(&layers, path))
             || layers.iter().any(|layer| layer.exclude.is_match(layer.relative(path)))
@@ -714,6 +763,30 @@ mod tests {
         let config = Config::parse("exclude = ['web']", PathBuf::from("/repo")).unwrap();
         assert!(config.is_excluded(Path::new("/repo/web/app.lua")));
         assert!(!config.is_excluded(Path::new("/repo/client/web.lua")));
+    }
+
+    #[test]
+    fn workspace_excludes_add_to_file_config_in_each_root() {
+        let mut config = Config::parse("exclude = ['web']", PathBuf::from("/repo")).unwrap();
+        let roots = [PathBuf::from("/repo"), PathBuf::from("/other")];
+        let patterns = ["[dev]", "dist/*.lua", "**/scratch/**", "*.generated.lua", "{invalid"].map(String::from);
+        config.set_workspace_excludes(&roots, &patterns);
+        for root in &roots {
+            assert!(config.excludes_entry(&root.join("resources/[dev]")));
+            assert!(config.is_excluded(&root.join("resources/[dev]/demo/client.lua")));
+            assert!(config.is_excluded(&root.join("dist/build.lua")));
+            assert!(config.is_excluded(&root.join("res/scratch/sub/test.lua")));
+            assert!(config.is_excluded(&root.join("res/code.generated.lua")));
+            assert!(!config.is_excluded(&root.join("resources/d/main.lua")));
+            assert!(!config.is_excluded(&root.join("dist/sub/build.lua")));
+            assert!(!config.is_excluded(&root.join("res/dist/build.lua")));
+        }
+        assert!(config.notes().iter().any(|note| note.contains("{invalid")));
+        assert!(!config.is_excluded(Path::new("/elsewhere/[dev]/main.lua")));
+        assert!(config.is_excluded(Path::new("/repo/web/main.lua")));
+        config.set_workspace_excludes(&roots, &[]);
+        assert!(!config.is_excluded(Path::new("/repo/[dev]/main.lua")));
+        assert!(config.notes().is_empty());
     }
 
     #[test]

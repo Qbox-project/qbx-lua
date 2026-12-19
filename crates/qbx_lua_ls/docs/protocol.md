@@ -12,6 +12,7 @@ For example:
 ```json
 {
   "library": ["/srv/fivem/resources"],
+  "workspace": { "ignoreDir": ["[dev]", "*.generated.lua"] },
   "diagnostics": {
     "enable": true,
     "workspace": true,
@@ -29,6 +30,7 @@ Use absolute paths in `library`; Windows paths such as `C:/server/resources` wor
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `library` | `[]` | Extra folders to index for types, definitions and resource imports. Their files that belong to no resource are [definition files](../../../docs/reference.md#definition-files-outside-resources), whose globals, types and export types reach every resource. Restart after changing it. |
+| `workspace.ignoreDir` | `[]` | Exclude files and folders from the index and diagnostics alongside project exclusions. Bare names match at any depth. Paths with `/` are relative to each workspace root. Brackets are literal, `*` stays within a segment and `**` crosses folders. Changes trigger a rescan. |
 | `diagnostics.enable` | `true` | Publish diagnostics. |
 | `diagnostics.workspace` | `true` | Also report diagnostics for closed files in the workspace. |
 | `diagnostics.rules` | `{}` | Rule levels, as `off`, `hint`, `info`, `warning` or `error`, for the rules the config file does not set. |
