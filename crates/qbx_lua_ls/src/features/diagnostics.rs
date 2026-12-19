@@ -18,14 +18,14 @@ use qbx_lua_analysis::{
 use qbx_lua_syntax::Span;
 use serde::{Deserialize, Serialize};
 
-use super::arguments::mismatched_arguments;
+use super::arguments::{mismatched_arguments, native_arg_kind};
 use super::assignments::mismatched_assignments;
 use super::callback_payloads::{missing_payloads, payloads, redundant_payloads, Payload};
 use super::casts::mismatched_casts;
 use super::class_cycles::circular_classes;
 use super::class_tables::missing_fields;
 use super::closes::unclosable_values;
-use super::comparisons::impossible_comparisons;
+use super::comparisons::{impossible_comparisons, Declared};
 use super::deprecated::deprecated_uses;
 use super::discards::discarded_returns;
 use super::doc_names::{undefined_doc_names, unextended_functions};
@@ -33,6 +33,7 @@ use super::injected_fields::injected_fields;
 use super::nil_checks::{unchecked_nils, UncheckedNils};
 use super::returns::{mismatched_returns, missing_returns, redundant_returns};
 use super::retyped_locals::retyped_locals;
+use super::sql_functions::passes_query;
 use super::strict_classes::undeclared_fields;
 use super::undefined_fields::undefined_fields;
 use super::unknown_types::{typed_by_declaration, unknown_types, unknown_values};
@@ -49,6 +50,9 @@ pub const SOURCE: &str = "qbx-lint";
 pub struct FixData {
     pub title: String,
     pub edits: Vec<(lsp_types::Range, String)>,
+    /// Whether it changes what the code does, so that it is no preferred fix; see `Fix::suggestion`.
+    #[serde(default)]
+    pub suggestion: bool,
 }
 
 /// The diagnostic settings of the editor, which apply where the configuration file leaves them out.
@@ -91,9 +95,10 @@ pub fn is_silenced(ws: &Workspace, path: &Path) -> bool {
 /// Whether `strict_classes` makes the classes declared in `file` strict. Only the workspace files
 /// whose diagnostics are reported follow it, so third-party classes stay loose unless they say
 /// otherwise.
-fn strict_by_default(ws: &Workspace, file: FileId) -> bool {
-    ws.lint_config.strict_classes
-        && ws.index.file(file).is_some_and(|f| f.origin == FileOrigin::Workspace && !is_silenced(ws, &f.path))
+pub(super) fn strict_by_default(ws: &Workspace, file: FileId) -> bool {
+    ws.index.file(file).is_some_and(|f| {
+        f.origin == FileOrigin::Workspace && ws.lint_config.strict_classes_at(&f.path) && !is_silenced(ws, &f.path)
+    })
 }
 
 /// What the type checks of one file share: one inference, whose cache of the types of locals each
@@ -105,6 +110,8 @@ struct CheckInput<'a> {
     payloads: OnceCell<Vec<Payload<'a>>>,
     /// The inline comments that suppress rules in the file.
     suppressions: Suppressions,
+    /// The `ignore_unused_prefix` of the file, whose names `no-unknown` leaves alone too.
+    unused_prefix: String,
 }
 
 impl<'a> CheckInput<'a> {
@@ -145,7 +152,7 @@ fn type_diagnostics<'a>(
         (PARAM_TYPE_MISMATCH, |input| mismatched_arguments(input.infer, &input.doc.chunk, input.payloads())),
         (UNDECLARED_FIELD, |input| {
             // Without a strict class there is nothing to find, so no assignment needs its type inferred.
-            if !input.ws.lint_config.strict_classes && !input.ws.index.has_strict_class() {
+            if !input.ws.lint_config.strict_classes_anywhere() && !input.ws.index.has_strict_class() {
                 return Vec::new();
             }
             undeclared_fields(input.infer, &input.doc.chunk, |file| strict_by_default(input.ws, file))
@@ -168,7 +175,7 @@ fn type_diagnostics<'a>(
         (MISSING_PARAMETER, |input| missing_payloads(input.infer, input.payloads())),
         (REDUNDANT_PARAMETER, |input| redundant_payloads(input.payloads())),
         (NO_UNKNOWN, |input| {
-            let prefix = &input.ws.lint_config.ignore_unused_prefix;
+            let prefix = &input.unused_prefix;
             let mut out = unknown_types(input.infer, prefix);
             out.extend(unknown_values(input.infer, &input.doc.chunk, input.payloads(), prefix));
             out
@@ -183,7 +190,8 @@ fn type_diagnostics<'a>(
         }),
     ];
     let suppressions = Suppressions::parse(&doc.text, &doc.chunk.comments, &doc.lines);
-    let input = CheckInput { ws, doc, infer, payloads: OnceCell::new(), suppressions };
+    let unused_prefix = config.ignore_unused_prefix.clone();
+    let input = CheckInput { ws, doc, infer, payloads: OnceCell::new(), suppressions, unused_prefix };
     // A parameter typed by what its function is written as, such as the `fun(source: number, ...)`
     // of a callback wrapper, needs no `@param` of its own. The linter only knows the function types
     // that the functions of its resource document.
@@ -282,6 +290,7 @@ pub(crate) fn diagnostics_with_support(
                 manifest: &resource.manifest,
                 started_before: started_before.as_ref(),
                 installed: start_order.map(|order| &order.installed),
+                fxv2_natives: resource.uses_fxv2_natives(),
             }),
             _ => None,
         };
@@ -292,8 +301,10 @@ pub(crate) fn diagnostics_with_support(
         } else {
             None
         };
+        let strict_classes = |file| strict_by_default(ws, file);
         let ctx = FileContext::new(doc.file, &doc.text, &doc.chunk, &doc.resolution);
-        let infer = Infer::new(&ctx, &ws.index).with_strict(config.strict());
+        let infer = Infer::new(&ctx, &ws.index).with_strict(config.strict()).with_strict_classes(&strict_classes);
+        let declared = Declared::new(&infer);
         let mut found = check_file(&FileInput {
             relative_path: &relative_path,
             source: &doc.text,
@@ -306,6 +317,8 @@ pub(crate) fn diagnostics_with_support(
             crossrefs: Some(crossrefs),
             locale: support.and_then(|support| support.locale).or(owned_locale.as_ref()),
             value_count: Some(&|call| infer.value_count(call)),
+            native_arg: Some(&|arg| native_arg_kind(&infer, &declared, arg)),
+            takes_query: Some(&|call| passes_query(&infer, call)),
         });
         type_diagnostics(ws, doc, &infer, &config, &mut found);
         found
@@ -320,6 +333,7 @@ pub(crate) fn diagnostics_with_support(
             let fix = d.fix.as_ref().map(|fix| FixData {
                 title: fix.title.clone(),
                 edits: fix.edits.iter().map(|e| (range(e.span), e.new_text.clone())).collect(),
+                suggestion: fix.suggestion,
             });
             Diagnostic {
                 range: range(d.span),

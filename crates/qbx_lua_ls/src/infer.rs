@@ -5,15 +5,19 @@ use std::sync::Arc;
 
 use lsp_types::Range;
 use qbx_fivem_data::{native, Side};
-use qbx_lua_analysis::env::leading_doc_lines;
+use qbx_lua_analysis::env::{argument_doc_anchor, leading_doc_lines, trailing_doc_line};
+use qbx_lua_analysis::invoke;
 use qbx_lua_analysis::scope::{LocalId, LocalKind, Resolution, Resolved};
 use qbx_lua_analysis::side_guard::SideRegions;
 use qbx_lua_syntax::ast::*;
-use qbx_lua_syntax::{CommentKind, NumberValue, SmolStr, Span};
+use qbx_lua_syntax::{Comment, CommentKind, NumberValue, SmolStr, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::callback_wrappers::{self, Wrapper};
-use crate::index::{instance_class, instance_owner, ClassDef, Distance, FileId, Index, Symbol, SymbolKind};
+use crate::features::class_tables::{Classes, Key};
+use crate::index::{
+    instance_class, instance_owner, ClassDef, Distance, FileId, FileOrigin, Index, ResourceEntry, Symbol, SymbolKind,
+};
 use crate::locate::{expression_at, statement_at};
 use crate::luacats::{applies_on, own_type, parse_doc_lines, CastEntry, DocExtend, DocGroup, DocOperator};
 use crate::narrow::{Casts, Fact, Flow, Origin, Version, DECLARATION};
@@ -40,7 +44,8 @@ mod kind {
 }
 
 /// How well a call's arguments line up with a signature. Each fit counts the arguments that are one
-/// of the literal values their parameter lists, like `"keyPressed"` for `action: "keyPressed"`.
+/// of the literal values their parameter lists, like `"keyPressed"` for `action: "keyPressed"`, and
+/// those whose class their parameter names.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Fit {
     No,
@@ -51,11 +56,14 @@ enum Fit {
 
 /// The literal arguments a parameter lists, and of those the ones it takes alone: `"keyPressed"`
 /// is listed by `"keyPressed"|"keyReleased"|string` too, but only `action: "keyPressed"` pins it.
-/// Then the arguments of a known kind whose parameter declares the kinds it takes.
+/// `classes` scores the arguments of a class by their parameters, as `class_match` does, so
+/// `fun(x: vector3)` wins over `fun(x: vector2)` for a `vector3`. Then the arguments of a known kind
+/// whose parameter declares the kinds it takes.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Literals {
     listed: usize,
     pinned: usize,
+    classes: usize,
     typed: usize,
 }
 
@@ -113,7 +121,7 @@ pub enum Decl<'a> {
     Local { stmt: &'a Stmt, index: usize },
     LocalFunction { stmt: &'a Stmt, func: &'a FuncBody },
     Param { func: &'a FuncBody, index: usize, doc_anchor: Option<u32>, expected: Option<Expected<'a>> },
-    SelfParam { name: &'a FuncName },
+    SelfParam { name: &'a FuncName, doc_anchor: u32 },
     NumericFor,
     GenericFor { stmt: &'a Stmt, index: usize },
 }
@@ -168,6 +176,9 @@ pub struct FileContext<'a> {
     /// The metatables that `setmetatable(name, metatable)` calls give each local, with where each
     /// call ends.
     set_metatables: FxHashMap<LocalId, Vec<(u32, &'a Expr)>>,
+    /// Where each `local` statement and assignment ends, by its start: a doc comment after it on
+    /// its last line is its own too.
+    statement_ends: FxHashMap<u32, u32>,
     docs: RefCell<FxHashMap<u32, Rc<DocGroup>>>,
     flow: OnceCell<Flow<'a>>,
     casts: OnceCell<Casts>,
@@ -177,12 +188,14 @@ impl<'a> FileContext<'a> {
     pub fn new(file: FileId, source: &'a str, chunk: &'a Chunk, resolution: &'a Resolution) -> Self {
         let mut collector = DeclCollector {
             source,
+            comments: &chunk.comments,
             decls: FxHashMap::default(),
             call_anchors: FxHashMap::default(),
             tables: FxHashMap::default(),
             functions: FxHashMap::default(),
             index_writes: Vec::new(),
             set_metatables: Vec::new(),
+            statement_ends: FxHashMap::default(),
             enclosing: Vec::new(),
         };
         collector.block(&chunk.block);
@@ -203,6 +216,7 @@ impl<'a> FileContext<'a> {
             functions: collector.functions,
             index_writes: collector.index_writes,
             set_metatables,
+            statement_ends: collector.statement_ends,
             docs: RefCell::new(FxHashMap::default()),
             flow: OnceCell::new(),
             casts: OnceCell::new(),
@@ -233,7 +247,10 @@ impl<'a> FileContext<'a> {
         if let Some(doc) = self.docs.borrow().get(&stmt_start) {
             return doc.clone();
         }
-        let lines = leading_doc_lines(self.source, &self.chunk.comments, stmt_start);
+        let mut lines = leading_doc_lines(self.source, &self.chunk.comments, stmt_start);
+        if let Some(end) = self.statement_ends.get(&stmt_start) {
+            lines.extend(trailing_doc_line(self.source, &self.chunk.comments, *end));
+        }
         let doc = Rc::new(parse_doc_lines(&lines));
         self.docs.borrow_mut().insert(stmt_start, doc.clone());
         doc
@@ -296,10 +313,13 @@ impl<'a> FileContext<'a> {
         }
     }
 
-    /// Where the doc comment of the functions passed to a call is read: the start of the call, or
-    /// of the `x = f(...)` or `local x = f(...)` statement the call is the value of.
-    pub fn call_doc_anchor(&self, call_start: u32) -> u32 {
-        self.call_anchors.get(&call_start).copied().unwrap_or(call_start)
+    /// Where the doc comment of a function passed to a call is read: right above the argument at
+    /// `arg_start`, when the function starts a line of its own below `---` lines, or else at the
+    /// start of the call, or of the `x = f(...)` or `local x = f(...)` statement the call is the
+    /// value of.
+    pub fn arg_doc_anchor(&self, arg_start: u32, call_start: u32) -> u32 {
+        let anchor = self.call_anchors.get(&call_start).copied().unwrap_or(call_start);
+        argument_doc_anchor(self.source, &self.chunk.comments, arg_start, anchor)
     }
 
     pub fn local_owner_key(&self, decl_start: u32) -> SmolStr {
@@ -315,12 +335,14 @@ impl<'a> FileContext<'a> {
 
 struct DeclCollector<'a> {
     source: &'a str,
+    comments: &'a [Comment],
     decls: FxHashMap<u32, Decl<'a>>,
     call_anchors: FxHashMap<u32, u32>,
     tables: FxHashMap<u32, Expected<'a>>,
     functions: FxHashMap<u32, Expected<'a>>,
     index_writes: Vec<(&'a Expr, &'a Expr)>,
     set_metatables: Vec<(&'a Name, u32, &'a Expr)>,
+    statement_ends: FxHashMap<u32, u32>,
     /// The functions whose bodies are being walked, innermost last, with their doc comments.
     enclosing: Vec<(&'a FuncBody, Option<u32>)>,
 }
@@ -348,6 +370,7 @@ impl<'a> DeclCollector<'a> {
         let anchor = Some(stmt.span.start);
         match &stmt.kind {
             StmtKind::Local { names, exprs, in_unpack } => {
+                self.statement_ends.insert(stmt.span.start, stmt.span.end);
                 for (index, name) in names.iter().enumerate() {
                     self.decls.insert(name.name.span.start, Decl::Local { stmt, index });
                 }
@@ -366,11 +389,12 @@ impl<'a> DeclCollector<'a> {
             }
             StmtKind::Function { name, func } => {
                 if name.method.is_some() {
-                    self.decls.insert(func.params_span.start, Decl::SelfParam { name });
+                    self.decls.insert(func.params_span.start, Decl::SelfParam { name, doc_anchor: stmt.span.start });
                 }
                 self.func(func, anchor, Some(Expected::Member { stmt }));
             }
             StmtKind::Assign { targets, exprs } => {
+                self.statement_ends.insert(stmt.span.start, stmt.span.end);
                 targets.iter().for_each(|e| self.expr(e, None));
                 for (target, value) in targets.iter().zip(exprs) {
                     match &target.kind {
@@ -547,11 +571,39 @@ impl<'a> DeclCollector<'a> {
         for (arg_index, arg) in args.iter().enumerate() {
             let at = Expected::Arg { call, arg_index };
             match &arg.kind {
-                ExprKind::Function(func) => self.func(func, Some(doc_anchor.unwrap_or(call.span.start)), Some(at)),
+                ExprKind::Function(func) => {
+                    let anchor = doc_anchor.unwrap_or(call.span.start);
+                    let anchor = argument_doc_anchor(self.source, self.comments, arg.span.start, anchor);
+                    self.func(func, Some(anchor), Some(at))
+                }
                 _ => self.value(arg, None, at),
             }
         }
     }
+}
+
+/// A lookup that a cycle can run through: of the type of a local, or of the value that one of its
+/// origins gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    Local(LocalId),
+    Origin(LocalId, u32),
+}
+
+impl Lookup {
+    fn local(self) -> LocalId {
+        match self {
+            Lookup::Local(id) | Lookup::Origin(id, _) => id,
+        }
+    }
+}
+
+/// Whether what a lookup found is kept, as `Infer::settle` tells.
+enum Settled {
+    Yes,
+    No,
+    /// It is kept once the lookup that comes first in the cycle it ran through is.
+    After(Lookup),
 }
 
 #[derive(Clone, Debug)]
@@ -577,11 +629,17 @@ pub struct Infer<'a> {
     /// Guarded regions, which narrow the side of the calls in them for `(server)` overloads.
     regions: OnceCell<SideRegions>,
     locals: RefCell<FxHashMap<LocalId, Type>>,
-    in_progress: RefCell<FxHashSet<LocalId>>,
+    /// The lookups of the types of locals, and of the values their origins give them, that have yet
+    /// to end, in the order they began.
+    running: RefCell<Vec<Lookup>>,
+    /// The running lookups that the lookups since the innermost `complete` or `settle` read again
+    /// through another local, as a function that calls back the function calling it does, each with
+    /// the lookup of that cycle that comes first. What such a lookup finds depends on where the cycle
+    /// was entered, so it is not cached.
+    cut: RefCell<Vec<(Lookup, Lookup)>>,
     /// The types of the values that the declarations and assignments of locals give them, by the
     /// local and the origin of the value.
     origins: RefCell<FxHashMap<(LocalId, u32), Type>>,
-    origins_in_progress: RefCell<FxHashSet<(LocalId, u32)>>,
     /// The types of the values that each set of `Origin::Others` of a local stands for, each once,
     /// by the local and the origin of the set.
     others: RefCell<SetTypes>,
@@ -604,8 +662,11 @@ pub struct Infer<'a> {
     /// The functions of this file whose types are inferred for the index, by the name that declares
     /// each and its range, as `typing` sets them.
     typing: RefCell<Vec<(SmolStr, Range)>>,
-    /// Whether the diagnostics this inference serves follow `strict`; see `Infer::strict`.
+    /// Whether the file this inference serves follows `strict`; see `Infer::strict`.
     strict: bool,
+    /// Whether `strict_classes` makes the classes declared in a file strict, for the guards that
+    /// tell a strict class from one that declares a field; see `Infer::with_strict_classes`.
+    strict_classes: Option<&'a dyn Fn(FileId) -> bool>,
 }
 
 /// Natives call their handles `Vehicle`, `Ped` and so on. They are integers, and resources (ox_lib,
@@ -613,7 +674,7 @@ pub struct Infer<'a> {
 pub(crate) const NATIVE_HANDLE_TYPES: &[&str] =
     &["Vehicle", "Ped", "Entity", "Object", "Player", "Hash", "Cam", "Blip", "Pickup", "ScrHandle", "FireId"];
 
-fn native_type(name: &str) -> Type {
+pub(crate) fn native_type(name: &str) -> Type {
     if NATIVE_HANDLE_TYPES.contains(&name) {
         return Type::Handle(SmolStr::new(name));
     }
@@ -669,9 +730,9 @@ impl<'a> Infer<'a> {
             side,
             regions: OnceCell::new(),
             locals: RefCell::new(FxHashMap::default()),
-            in_progress: RefCell::new(FxHashSet::default()),
+            running: RefCell::new(Vec::new()),
+            cut: RefCell::new(Vec::new()),
             origins: RefCell::new(FxHashMap::default()),
-            origins_in_progress: RefCell::new(FxHashSet::default()),
             others: RefCell::new(FxHashMap::default()),
             stored: RefCell::new(FxHashMap::default()),
             storing: RefCell::new(FxHashSet::default()),
@@ -683,19 +744,77 @@ impl<'a> Infer<'a> {
             truncated: Cell::new(false),
             typing: RefCell::new(Vec::new()),
             strict: false,
+            strict_classes: None,
         }
     }
 
-    /// An inference for the diagnostics of a file whose configuration sets `strict` so.
+    /// An inference for a file whose configuration sets `strict` so.
     pub fn with_strict(mut self, strict: bool) -> Self {
         self.strict = strict;
         self
     }
 
+    /// An inference for a workspace where `applies` tells whether `strict_classes` makes the classes
+    /// declared in a file strict.
+    pub fn with_strict_classes(mut self, applies: &'a dyn Fn(FileId) -> bool) -> Self {
+        self.strict_classes = Some(applies);
+        self
+    }
+
+    /// The type of value `index` of those `native` returns where this file reads it otherwise than
+    /// the native data gives it. With `strict`, the Lua wrapper of a native gives a `BOOL` result as
+    /// `1` or `false`, and the `BOOL` that a pointer it fills holds as the integer `0` or `1`, unless
+    /// the resource calls the fxv2 natives, which give both as a `boolean`.
+    pub fn native_return(&self, native: &qbx_fivem_data::Native, index: usize) -> Option<Type> {
+        if !self.strict || native.returns().nth(index) != Some("boolean") || self.uses_fxv2_natives() {
+            return None;
+        }
+        Some(match index == 0 && native.returns_result() {
+            true => Type::union([Type::IntLit(1), Type::BooleanLit(false)]),
+            false => Type::union([Type::IntLit(0), Type::IntLit(1)]),
+        })
+    }
+
+    /// Whether the resource of the file calls the fxv2 natives; see `ResourceEntry::uses_fxv2_natives`.
+    pub fn uses_fxv2_natives(&self) -> bool {
+        self.index.resource_of(self.ctx.file).is_some_and(ResourceEntry::uses_fxv2_natives)
+    }
+
+    /// The native that a call of `base` with `args` invokes by its hash, as
+    /// `Citizen.InvokeNative(0x49733E92263139D1, vehicle)` invokes `SetVehicleOnGroundProperly`,
+    /// read as `read_native` reads it, when `base` is the runtime's `Citizen.InvokeNative`.
+    pub fn invoked_native(&self, base: &Expr, args: &[Expr]) -> Option<qbx_fivem_data::Native> {
+        let ExprKind::Field { base: root, .. } = &base.kind else { return None };
+        let ExprKind::Name(root) = &root.kind else { return None };
+        if !matches!(self.ctx.resolution.resolve_at(root.span.start), Some(Resolved::Global(_))) {
+            return None;
+        }
+        invoke::invoked_native(base, args).map(|native| self.read_native(native))
+    }
+
+    /// `native` as this file reads its parameters: with `strict`, a call passes each but the pointer
+    /// that the wrapper takes as an initial value; see `Native::strictly`.
+    pub fn read_native(&self, native: qbx_fivem_data::Native) -> qbx_fivem_data::Native {
+        native.strictly(self.strict)
+    }
+
+    /// The signature of `native`, with its parameters as `read_native` and the types of the values
+    /// it returns as `native_return` reads them.
+    pub fn native_signature(&self, native: &qbx_fivem_data::Native) -> String {
+        let native = self.read_native(*native);
+        let returns: Vec<String> = native
+            .returns()
+            .enumerate()
+            .map(|(index, ty)| self.native_return(&native, index).map_or_else(|| ty.to_string(), |ty| ty.to_string()))
+            .collect();
+        native.signature_returning(&returns.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
     /// Whether the diagnostics of the file follow the `strict` setting, reporting what TypeScript's
     /// strict mode reports where lua-language-server does not, such as `n + 1` for a `number?`.
-    /// Rules that check something only in strict mode, or less of it outside, ask here. Only the
-    /// diagnostics set it: what the index, hover and completion infer never depends on it.
+    /// Rules that check something only in strict mode, or less of it outside, ask here. The
+    /// diagnostics set it, and so do hover, signature help and completion, which show the types the
+    /// diagnostics check; what the index infers never depends on it.
     pub fn strict(&self) -> bool {
         self.strict
     }
@@ -761,13 +880,18 @@ impl<'a> Infer<'a> {
     }
 
     /// What `f` gives, and whether it is complete: a lookup that `MAX_DEPTH` cut short may find
-    /// more when it starts from a shallower point, so it is not cached.
+    /// more when it starts from a shallower point, and one that read a running lookup again through
+    /// another local depends on where that cycle was entered, so neither is cached.
     fn complete<T>(&self, f: impl FnOnce() -> T) -> (T, bool) {
         let outer = self.truncated.replace(false);
+        let outer_cut = self.cut.take();
         let out = f();
         let truncated = self.truncated.get();
         self.truncated.set(outer || truncated);
-        (out, !truncated)
+        let cut = self.cut.replace(outer_cut);
+        let complete = !truncated && cut.is_empty();
+        self.cut.borrow_mut().extend(cut);
+        (out, complete)
     }
 
     pub fn expr(&self, expr: &Expr) -> Type {
@@ -877,7 +1001,10 @@ impl<'a> Infer<'a> {
     fn name(&self, name: &Name) -> Type {
         match self.ctx.resolution.resolve_at(name.span.start) {
             Some(Resolved::Local(id)) => self.local_type_at(id, name.span.start),
-            _ => self.global_type_at(&name.text, Some(name.span.start)),
+            _ => {
+                let ty = self.global_type_at(&name.text, Some(name.span.start));
+                self.global_narrowed(&name.text, name.span.start, ty, false)
+            }
         }
     }
 
@@ -1055,6 +1182,10 @@ impl<'a> Infer<'a> {
             return Ok(ty.clone());
         }
         let declared = self.expand_aliases(ty, 0);
+        let facts: Vec<Cow<'f, Fact>> = facts.collect();
+        let facts: Vec<Cow<'f, Fact>> =
+            facts.iter().map(|fact| self.with_field_types(fact, &declared, &facts)).collect();
+        let facts = facts.into_iter();
         // A name that is no class or alias, as the `T` of `---@generic T` in its function, may hold
         // any value, so the guards leave it as it is, as TypeScript keeps a `T`, and narrow the rest.
         let parts = match &declared {
@@ -1071,6 +1202,186 @@ impl<'a> Infer<'a> {
         }
         let left = narrowed_by(&Type::union(known), facts).ok();
         Ok(Type::union(left.into_iter().chain(opaque)))
+    }
+
+    /// `fact`, with the `Fact::Field`s, `Fact::FieldFalsy`s and `Fact::FieldSet`s it holds read into
+    /// the `Fact::Without`s they make of `declared`, given `facts`, all that hold with it: the
+    /// literals that the `~=` comparisons of a field among them rule out together, as `"component"`
+    /// and `"prop"` do for a `"component"|"prop"`.
+    fn with_field_types<'f>(&self, fact: &Cow<'f, Fact>, declared: &Type, facts: &[Cow<'f, Fact>]) -> Cow<'f, Fact> {
+        match &**fact {
+            Fact::Field { key, value, equal } => {
+                let excluded: Vec<&Type> = facts
+                    .iter()
+                    .filter_map(|other| match &**other {
+                        Fact::Field { key: other, value, equal: false } if other == key => Some(value),
+                        _ => None,
+                    })
+                    .collect();
+                Cow::Owned(self.field_fact(declared, key, value, *equal, &excluded))
+            }
+            Fact::FieldFalsy { key } => Cow::Owned(self.falsy_field_fact(declared, key)),
+            Fact::FieldSet { key, truthy } => Cow::Owned(self.set_field_fact(declared, key, *truthy)),
+            Fact::AnyOf(alternatives)
+                if alternatives.iter().flatten().any(|fact| {
+                    matches!(fact, Fact::Field { .. } | Fact::FieldFalsy { .. } | Fact::FieldSet { .. })
+                }) =>
+            {
+                let read = |fact: &Fact| match fact {
+                    Fact::Field { key, value, equal } => self.field_fact(declared, key, value, *equal, &[]),
+                    Fact::FieldFalsy { key } => self.falsy_field_fact(declared, key),
+                    Fact::FieldSet { key, truthy } => self.set_field_fact(declared, key, *truthy),
+                    other => other.clone(),
+                };
+                Cow::Owned(Fact::AnyOf(alternatives.iter().map(|facts| facts.iter().map(read).collect()).collect()))
+            }
+            _ => fact.clone(),
+        }
+    }
+
+    /// The types of `declared` that its field `key` being equal to the literal `value` rules out, or
+    /// without `equal` being different from it and from `excluded`, as a `Fact::Without`. A field
+    /// differs from those literals in every type but those that declare it as them alone. A field
+    /// equals one in the types that list the literal in the type they declare for it, as
+    /// lua-language-server narrows: `ReportsTab` of `BaseTab|ReportsTab` for `tab.type == "reports"`,
+    /// though the `TabType` alias of `BaseTab` lists it too. Without such types, and with `strict` as
+    /// TypeScript narrows, it equals one in every type whose field may hold it, or that declares no
+    /// such field.
+    fn field_fact(&self, declared: &Type, key: &str, value: &Type, equal: bool, excluded: &[&Type]) -> Fact {
+        let parts = match declared {
+            Type::Union(parts) => &parts[..],
+            one => std::slice::from_ref(one),
+        };
+        // The type each part declares for the field, as it is written.
+        let fields: Vec<Option<Type>> = parts
+            .iter()
+            .map(|part| match part {
+                Type::Nil => None,
+                _ => self.member(part, key).map(|member| member.ty),
+            })
+            .collect();
+        let lists = |field: &Option<Type>| match field {
+            Some(Type::Union(types)) => types.contains(value),
+            Some(ty) => ty == value,
+            None => false,
+        };
+        let may_hold = |field: &Option<Type>| {
+            let Some(field) = field else { return true };
+            let field = self.expand_aliases(field, 0);
+            let types = match &field {
+                Type::Union(types) => &types[..],
+                one => std::slice::from_ref(one),
+            };
+            types.iter().any(|ty| {
+                ty == value
+                    || matches!(ty, Type::Unknown | Type::Any)
+                    || self.names_no_type(ty)
+                    || matches!(
+                        (value, ty),
+                        (Type::StringLit(_), Type::String)
+                            | (Type::IntLit(_), Type::Integer | Type::Number | Type::Handle(_))
+                            | (Type::BooleanLit(_), Type::Boolean)
+                    )
+            })
+        };
+        let differs = |field: &Option<Type>| {
+            let Some(field) = field else { return false };
+            let field = self.expand_aliases(field, 0);
+            let types = match &field {
+                Type::Union(types) => &types[..],
+                one => std::slice::from_ref(one),
+            };
+            types.iter().all(|ty| ty.is_literal() && (ty == value || excluded.contains(&ty)))
+        };
+        let listed = equal && !self.strict() && fields.iter().any(lists);
+        let rules_out = |field: &Option<Type>| match (equal, listed) {
+            (true, true) => !lists(field),
+            (true, false) => !may_hold(field),
+            (false, _) => differs(field),
+        };
+        let ruled_out = parts.iter().zip(&fields).filter(|(_, field)| rules_out(field)).map(|(part, _)| part.clone());
+        Fact::Without(ruled_out.collect())
+    }
+
+    /// The types of `declared` that its field `key` being `nil` or `false` rules out, as a
+    /// `Fact::Without`: those that declare the field with a type that never is, as `Inventory` for
+    /// `---@field content Item[]`. A type that declares no such field reads `nil` from it, as a
+    /// `vector2` or a `table<string, Item>` does, and a field that is optional, a boolean, of a type
+    /// that tells nothing or only typed from what code stores in it may be either. A number or a
+    /// boolean is ruled out too, as reading a field from one raises an error. A function stays, as
+    /// the `fun` that `---@cast Inventory +fun()` adds to a table its metatable makes callable does.
+    fn falsy_field_fact(&self, declared: &Type, key: &str) -> Fact {
+        let parts = match declared {
+            Type::Union(parts) => &parts[..],
+            one => std::slice::from_ref(one),
+        };
+        let never_falsy = |part: &Type| {
+            let members = self.guarded(|| self.members_matching(part, Some(key)));
+            let mut typed = members.iter().filter(|member| !member.inferred).peekable();
+            typed.peek().is_some() && typed.all(|member| self.never_falsy(&member.ty))
+        };
+        Fact::Without(parts.iter().filter(|part| has_no_fields(part) || never_falsy(part)).cloned().collect())
+    }
+
+    /// The types of `declared` that its field `key` not being `nil`, and with `truthy` not `false`
+    /// either, rules out, as a `Fact::Without`: those that declare the field as only those values,
+    /// and a strict class that does not declare it, as `Other` for `value.physical` of a `Lb|Other`.
+    /// Any other class that does not declare the field stays, as a table of it may hold more than
+    /// its fields. A number or a boolean is ruled out too, as reading a field from one raises an
+    /// error.
+    fn set_field_fact(&self, declared: &Type, key: &str, truthy: bool) -> Fact {
+        let parts = match declared {
+            Type::Union(parts) => &parts[..],
+            one => std::slice::from_ref(one),
+        };
+        let never_set = |part: &Type| {
+            let members = self.guarded(|| self.members_matching(part, Some(key)));
+            let mut typed = members.iter().filter(|member| !member.inferred).peekable();
+            typed.peek().is_some() && typed.all(|member| self.never_set(&member.ty, truthy))
+        };
+        let lacks = |part: &Type| {
+            let classes = Classes::new(self);
+            classes.class_of(part, self.ctx.file).is_some_and(|(class, _, view)| {
+                classes.is_strict(&class, view, |file| self.strict_classes.is_some_and(|applies| applies(file)))
+                    && !classes.declares(&class, view, &Key::Name(key))
+            })
+        };
+        let ruled_out = parts.iter().filter(|part| has_no_fields(part) || never_set(part) || lacks(part));
+        Fact::Without(ruled_out.cloned().collect())
+    }
+
+    /// Whether every value of `ty` is `nil`, or with `truthy` `nil` or `false`.
+    fn never_set(&self, ty: &Type, truthy: bool) -> bool {
+        let ty = self.expand_aliases(ty, 0);
+        let parts = match &ty {
+            Type::Union(parts) => &parts[..],
+            one => std::slice::from_ref(one),
+        };
+        !parts.is_empty()
+            && parts.iter().all(|part| matches!(part, Type::Nil) || (truthy && *part == Type::BooleanLit(false)))
+    }
+
+    /// Whether no value of `ty` is `nil` or `false`: a string, a number or a table never is, while a
+    /// `boolean`, a `string?` or a type that tells nothing, as `unknown` or a generic, may be.
+    fn never_falsy(&self, ty: &Type) -> bool {
+        let ty = self.expand_aliases(ty, 0);
+        let parts = match &ty {
+            Type::Union(parts) => &parts[..],
+            one => std::slice::from_ref(one),
+        };
+        !parts.is_empty()
+            && parts.iter().all(|part| match part {
+                Type::Nil
+                | Type::Boolean
+                | Type::BooleanLit(false)
+                | Type::Unknown
+                | Type::Any
+                | Type::Variadic(_)
+                | Type::Tuple(_)
+                | Type::Require(_)
+                | Type::NameOf(_) => false,
+                part => !self.names_no_type(part),
+            })
     }
 
     /// Whether `ty` is a name that names no class or alias the file sees, as a generic does in the
@@ -1126,7 +1437,8 @@ impl<'a> Infer<'a> {
     /// `fact`, or for a comparison with a local, what the type of that local where the comparison
     /// reads it tells, as TypeScript narrows by equality: `cam == activeCam` for an `activeCam` that
     /// is never `nil` or `false` rules those out of `cam`, and one with a local that holds a single
-    /// literal tells that `cam` holds it, or with `~=` that it does not.
+    /// literal tells that `cam` holds it, or with `~=` that it does not. `data?.job == job` for a
+    /// `job` that never gives `nil` there tells that `data` holds a value.
     fn typed_facts<'f>(&self, fact: &'f Fact) -> [Option<Cow<'f, Fact>>; 2] {
         let (other, at, equal) = match fact {
             Fact::SameAs { other, at } => (*other, *at, true),
@@ -1135,6 +1447,9 @@ impl<'a> Infer<'a> {
                 if alternatives.iter().flatten().any(|fact| matches!(fact, Fact::Operand { .. })) =>
             {
                 return [self.possible_alternatives(alternatives).map(Cow::Owned), None];
+            }
+            Fact::ReadIfNeverNil { other } => {
+                return [self.never_nil(*other).then_some(Cow::Owned(Fact::Truthy)), None]
             }
             _ => return [Some(Cow::Borrowed(fact)), None],
         };
@@ -1196,6 +1511,28 @@ impl<'a> Infer<'a> {
         })
     }
 
+    /// Whether the expression at `span` never gives `nil` there, as its type tells: a `string` never
+    /// does, and a `string?`, or a type that tells nothing, as `unknown` or a generic, may.
+    fn never_nil(&self, span: Span) -> bool {
+        let Some(expr) = expression_at(self.ctx.chunk, span) else { return false };
+        let ty = self.guarded(|| self.expand_aliases(&self.expr(expr), 0));
+        let parts = match &ty {
+            Type::Union(parts) => &parts[..],
+            one => std::slice::from_ref(one),
+        };
+        !parts.is_empty()
+            && parts.iter().all(|part| match part {
+                Type::Nil
+                | Type::Unknown
+                | Type::Any
+                | Type::Variadic(_)
+                | Type::Tuple(_)
+                | Type::Require(_)
+                | Type::NameOf(_) => false,
+                part => !self.names_no_type(part),
+            })
+    }
+
     /// Whether `expr` calls a native that no script of the workspace defines again.
     fn calls_native(&self, expr: &Expr) -> bool {
         let ExprKind::Call { callee, .. } = &expr.unparen().kind else { return false };
@@ -1214,6 +1551,13 @@ impl<'a> Infer<'a> {
         self.path_narrowed(field, expr.span.start, ty, through_calls)
     }
 
+    /// `ty`, the type of the global `name` where it is read at `offset`, as `field_narrowed` gives
+    /// it for a field.
+    pub fn global_narrowed(&self, name: &str, offset: u32, ty: Type, through_calls: bool) -> Type {
+        let Some(global) = self.ctx.flow().global(name) else { return ty };
+        self.path_narrowed(global, offset, ty, through_calls)
+    }
+
     /// `ty`, the type of the field `key` read from `base`, as `field_narrowed` gives it.
     pub fn member_narrowed(&self, base: &Expr, key: &str, ty: Type) -> Type {
         let flow = self.ctx.flow();
@@ -1223,23 +1567,32 @@ impl<'a> Infer<'a> {
 
     /// `ty`, the type of the field tracked as `field`, where it is read at `offset`: for each value
     /// that may reach the read and `Flow::counts` picks `through_calls`, `ty`, or the part of it that
-    /// the assignment which gives the value stores, without what the guards since rule out.
+    /// the assignment which gives the value stores, without what the guards since rule out. As for a
+    /// local, a value that the guards rule out entirely is left out, unless they rule out every one.
     fn path_narrowed(&self, field: LocalId, offset: u32, ty: Type, through_calls: bool) -> Type {
         let flow = self.ctx.flow();
         let values = flow.at(field, offset);
         let counted = values.iter().filter(|value| flow.counts(value.origin, self.strict(), through_calls));
-        let types = counted.map(|value| {
+        let (mut whole, mut kept, mut taken) = (Vec::new(), Vec::new(), Some(Vec::new()));
+        for value in counted {
             let base = match value.origin {
                 DECLARATION => ty.clone(),
                 origin => self.bounded(&ty, &self.stored_value(origin)),
             };
             let facts = value.facts.iter().filter(|(at, _)| *at <= offset).map(|(_, fact)| fact);
             match self.facts_left(&base, facts) {
-                Ok(left) | Err(Some(left)) => left,
-                Err(None) => base,
+                Ok(left) => kept.push(left),
+                Err(Some(as_is)) => taken.iter_mut().for_each(|taken| taken.push(as_is.clone())),
+                Err(None) => taken = None,
             }
-        });
-        merge_versions(types.collect())
+            whole.push(base);
+        }
+        let types = match (kept.is_empty(), taken) {
+            (false, _) => kept,
+            (true, Some(taken)) if !taken.is_empty() => taken,
+            _ => whole,
+        };
+        merge_versions(types)
     }
 
     /// The type of the value that the assignment of `origin` stores in a field, or `unknown` while
@@ -1388,6 +1741,19 @@ impl<'a> Infer<'a> {
         sets
     }
 
+    /// The type that the `---@type` or `---@class` lines above the definitions of the global `name`
+    /// agree on, when one declares it, such as the `string?` of `---@type string?` above
+    /// `TabletId = nil`. A definition without one only tells what it assigns. The runtime stubs do
+    /// not count: their `integer` for `source` leaves out the `''` that a local event gives it, and
+    /// lua-language-server's CfxLua library leaves `source` unknown.
+    pub fn annotated_global(&self, name: &str) -> Option<Type> {
+        let symbols = self.index.globals_named(name, self.ctx.file);
+        let typed = symbols.iter().filter(|(file, symbol)| self.annotates_global(*file, symbol));
+        let mut typed = typed.map(|(_, symbol)| &symbol.ty);
+        let first = typed.next()?;
+        typed.all(|ty| ty == first).then(|| first.clone())
+    }
+
     pub fn global_type(&self, name: &str) -> Type {
         self.global_type_at(name, None)
     }
@@ -1424,7 +1790,14 @@ impl<'a> Infer<'a> {
         match native(name) {
             Some(native) => {
                 let side = at.map_or(self.side, |at| self.side_at(at));
-                let fun = Arc::new(native_fun_type(&native.on(side)));
+                let native = self.read_native(native.on(side));
+                let mut fun = native_fun_type(&native);
+                for (index, ty) in fun.returns.iter_mut().enumerate() {
+                    if let Some(returned) = self.native_return(&native, index) {
+                        *ty = returned;
+                    }
+                }
+                let fun = Arc::new(fun);
                 Type::Fun(with_signatures(&fun, self.index.global_extensions(name, self.ctx.file)))
             }
             None => Type::Unknown,
@@ -1465,48 +1838,139 @@ impl<'a> Infer<'a> {
         with_signatures(fun, self.index.global_extensions(name, self.ctx.file))
     }
 
-    /// The declaration among `symbols`, those of one global, whose type the global takes: of the
-    /// ones that tell its value, one that is or may be a class, as lua-language-server lets a declared
-    /// type win, then one of a global table. Then the nearest: in the same file, then in its resource,
-    /// then elsewhere, where a class declared with `---@type` comes before a value that may be one, as
-    /// `Config = Config or {}` is the `LoafWrapperConfig|table` it declares, and the nearest folder
-    /// before the others. Last, the one whose type says most. A value of unknown type that the file
-    /// itself assigns tells it too, so that `GetPlayer = ESX.GetPlayerFromId` leaves the calls of its
-    /// own file unknown rather than taking another file's `GetPlayer`.
+    /// The declaration among `symbols`, those of one global, whose type the global takes: one that a
+    /// `---@type` or `---@class` line types, as lua-language-server lets a declared type win, so that
+    /// `TabletId = 5` in a handler leaves the `string?` that `---@type string?` above
+    /// `TabletId = nil` declares. The runtime stubs do not count, as `annotated_global` reads them.
+    /// Then, of the ones that tell its value, one that is or may be a class, then one of a global
+    /// table. Then the nearest: in the same file, then in its resource, then elsewhere, where a class
+    /// declared with `---@type` comes before a value that may be one, as `Config = Config or {}` is
+    /// the `LoafWrapperConfig|table` it declares, and the nearest folder before the others. Last, the
+    /// one whose type says most. A value of unknown type that the file itself assigns tells it too,
+    /// so that `GetPlayer = ESX.GetPlayerFromId` leaves the calls of its own file unknown rather than
+    /// taking another file's `GetPlayer`.
     pub fn preferred_global<'s>(&self, symbols: &'s [(FileId, &'s Symbol)]) -> Option<&'s (FileId, &'s Symbol)> {
         symbols.iter().max_by_key(|(file, symbol)| {
+            let annotated = self.annotates_global(*file, symbol);
             let own = *file == self.ctx.file && !matches!(symbol.ty, Type::Nil);
             let (place, folders) = self.index.distance(self.ctx.file, *file);
             let declared = matches!(symbol.ty, Type::Named(..));
             let table = table_rank(&symbol.ty);
             let (place, folders) = (std::cmp::Reverse(place), std::cmp::Reverse(folders));
-            (own || tells_global_value(&symbol.ty), table, place, declared, folders, symbol.ty.specificity())
+            let tells = own || tells_global_value(&symbol.ty);
+            (annotated, tells, table, place, declared, folders, symbol.ty.specificity())
         })
+    }
+
+    /// Whether the definition `symbol` of a global, in `file`, has a `---@type` or `---@class` line
+    /// that declares its type, outside the runtime stubs.
+    fn annotates_global(&self, file: FileId, symbol: &Symbol) -> bool {
+        symbol.typed && self.index.file(file).is_some_and(|entry| entry.origin != FileOrigin::Stub)
     }
 
     pub fn local_type(&self, id: LocalId) -> Type {
         if let Some(ty) = self.locals.borrow().get(&id) {
             return ty.clone();
         }
-        if !self.in_progress.borrow_mut().insert(id) {
+        // A local read while its own type is being found, as a function that calls itself or calls
+        // back the function calling it, is unknown there.
+        let key = Lookup::Local(id);
+        let running = self.running.borrow().iter().position(|lookup| *lookup == key);
+        if let Some(start) = running {
+            self.cut_at(start);
             return Type::Unknown;
         }
-        // A type that `MAX_DEPTH` cut short may be found whole from a shallower point, as the local
-        // at the end of a long chain of locals read from each other is, so it is not cached: which
-        // local the cut fell on would depend on which was read first.
-        let (ty, complete) = self.complete(|| self.guarded(|| self.compute_local(id)));
-        self.in_progress.borrow_mut().remove(&id);
-        if complete {
-            self.locals.borrow_mut().insert(id, ty.clone());
+        let (ty, settled) = self.settle(key, || {}, || self.guarded(|| self.compute_local(id)));
+        match settled {
+            Settled::Yes => {
+                self.locals.borrow_mut().insert(id, ty.clone());
+                ty
+            }
+            Settled::After(first) if self.look_up(first) => self.local_type(id),
+            Settled::After(_) | Settled::No => ty,
         }
-        ty
+    }
+
+    /// Runs `before` and then `find`, the lookup `key`, and tells whether what `find` finds is kept.
+    /// A lookup that `MAX_DEPTH` cut short may find more when it starts from a shallower point, as
+    /// the local at the end of a long chain of locals read from each other does, and one that read
+    /// a running lookup again through another local depends on which lookup of that cycle began
+    /// first, so neither is kept. A cycle of lookups, as of functions that call each other, is found
+    /// from the lookup of it that comes first, wherever it is entered, so that each lookup of it
+    /// finds the same whichever began first: when `key` is not that one, what it finds is kept once
+    /// that one is, and `key` runs again after it.
+    fn settle<T>(&self, key: Lookup, before: impl FnOnce(), find: impl FnOnce() -> T) -> (T, Settled) {
+        self.running.borrow_mut().push(key);
+        let outer_cut = self.cut.take();
+        before();
+        // What `before` finds is kept or not on its own; the lookups around `key` still depend on
+        // the running lookups other than `key` that it read again.
+        let before_cut: Vec<_> = self.cut.take().into_iter().filter(|(target, _)| *target != key).collect();
+        let outer_truncated = self.truncated.replace(false);
+        let found = find();
+        self.running.borrow_mut().pop();
+        let truncated = self.truncated.get();
+        self.truncated.set(outer_truncated || truncated);
+        let (own, other): (Vec<_>, Vec<_>) =
+            self.cut.replace(outer_cut).into_iter().partition(|(target, _)| *target == key);
+        self.cut.borrow_mut().extend(before_cut);
+        if truncated || !other.is_empty() {
+            self.cut.borrow_mut().extend(other);
+            return (found, Settled::No);
+        }
+        let first = own.into_iter().map(|(_, first)| first).min_by_key(|lookup| self.lookup_order(*lookup));
+        match first.filter(|first| *first != key) {
+            Some(first) => (found, Settled::After(first)),
+            None => (found, Settled::Yes),
+        }
+    }
+
+    /// Notes that a lookup read again the running lookup at `start` of `running`, which it is cut
+    /// short at, when the cycle runs through another local. The values that the origins of one
+    /// local give, as the assignments of a loop do, leave out those not known yet by design, as
+    /// `origin_type` tells.
+    fn cut_at(&self, start: usize) {
+        let running = self.running.borrow();
+        let cycle = &running[start..];
+        let target = cycle[0];
+        if cycle.iter().all(|lookup| lookup.local() == target.local()) {
+            return;
+        }
+        let first = cycle.iter().copied().min_by_key(|lookup| self.lookup_order(*lookup)).unwrap_or(target);
+        self.cut.borrow_mut().push((target, first));
+    }
+
+    /// Runs `lookup` and tells whether what it found is kept.
+    fn look_up(&self, lookup: Lookup) -> bool {
+        match lookup {
+            Lookup::Local(id) => {
+                self.local_type(id);
+                self.locals.borrow().contains_key(&id)
+            }
+            Lookup::Origin(id, origin) => {
+                self.origin_type(id, origin);
+                self.origins.borrow().contains_key(&(id, origin))
+            }
+        }
+    }
+
+    /// The order of the lookups of a cycle: by where their local is declared, the type of a local
+    /// before the values its origins give it, and those in the order they are written.
+    fn lookup_order(&self, lookup: Lookup) -> (u32, Option<u32>) {
+        let declared = self.ctx.resolution.local(lookup.local()).decl.start;
+        match lookup {
+            Lookup::Local(_) => (declared, None),
+            Lookup::Origin(_, origin) => (declared, Some(origin)),
+        }
     }
 
     fn compute_local(&self, id: LocalId) -> Type {
         let local = self.ctx.resolution.local(id);
         if local.kind == LocalKind::ImplicitSelf {
             return match self.ctx.decl(local.decl.start) {
-                Some(Decl::SelfParam { name }) => self.self_type(name),
+                Some(Decl::SelfParam { name, doc_anchor }) => {
+                    self.declared_self(*doc_anchor).unwrap_or_else(|| self.self_type(name))
+                }
                 _ => Type::Unknown,
             };
         }
@@ -1536,7 +2000,9 @@ impl<'a> Infer<'a> {
                 }
                 expected.as_ref().and_then(|e| self.expected_param(e, *index)).unwrap_or_default()
             }
-            Decl::SelfParam { name } => self.self_type(name),
+            Decl::SelfParam { name, doc_anchor } => {
+                self.declared_self(*doc_anchor).unwrap_or_else(|| self.self_type(name))
+            }
             Decl::NumericFor => Type::Number,
             Decl::GenericFor { stmt, index } => self.for_in_type(stmt, *index),
         }
@@ -1558,20 +2024,29 @@ impl<'a> Infer<'a> {
             return Some(ty.clone());
         }
         // Origins are numbered in the order they are written.
-        let later = |(local, other): &(LocalId, u32)| *local == id && *other <= origin;
-        if self.origins_in_progress.borrow().iter().any(later) {
+        let later =
+            |lookup: &Lookup| matches!(lookup, Lookup::Origin(local, other) if *local == id && *other <= origin);
+        let running: Vec<usize> =
+            self.running.borrow().iter().enumerate().filter(|(_, lookup)| later(lookup)).map(|(at, _)| at).collect();
+        if !running.is_empty() {
+            running.into_iter().for_each(|start| self.cut_at(start));
             return None;
         }
-        self.origins_in_progress.borrow_mut().insert(key);
-        for earlier in self.ctx.flow().chained(id).iter().take_while(|earlier| **earlier < origin) {
-            self.origin_type(id, *earlier);
+        let before = || {
+            for earlier in self.ctx.flow().chained(id).iter().take_while(|earlier| **earlier < origin) {
+                self.origin_type(id, *earlier);
+            }
+        };
+        let (ty, settled) =
+            self.settle(Lookup::Origin(id, origin), before, || self.guarded(|| self.compute_origin(id, origin)));
+        match settled {
+            Settled::Yes => {
+                self.origins.borrow_mut().insert(key, ty.clone());
+                Some(ty)
+            }
+            Settled::After(first) if self.look_up(first) => self.origin_type(id, origin),
+            Settled::After(_) | Settled::No => Some(ty),
         }
-        let (ty, complete) = self.complete(|| self.guarded(|| self.compute_origin(id, origin)));
-        self.origins_in_progress.borrow_mut().remove(&key);
-        if complete {
-            self.origins.borrow_mut().insert(key, ty.clone());
-        }
-        Some(ty)
     }
 
     fn compute_origin(&self, id: LocalId, origin: u32) -> Type {
@@ -1720,13 +2195,18 @@ impl<'a> Infer<'a> {
     }
 
     /// What a local declared as `declared` holds once it is given a value of type `value`: the parts
-    /// of `declared` of the kinds of value it may be, as the `string` of a `string?` for `'x'`. A
-    /// value of no known kind, or of none of those kinds, which `assign-type-mismatch` reports,
-    /// leaves all of it.
+    /// of `declared` of the kinds of value it may be, as the `string` of a `string?` for `'x'`, and
+    /// the class of a value that is a class `declared` names or a subclass of one, as `point =
+    /// toVector3(point)` makes a `vector3` of a `vector3|vector4|TablePoint`, as lua-language-server
+    /// narrows them. A value of no known kind, or of none of those kinds, which
+    /// `assign-type-mismatch` reports, leaves all of it.
     pub fn bounded(&self, declared: &Type, value: &Type) -> Type {
         let fun = FunType::default();
         let Some(kinds) = self.value_kinds(&fun, value, false, 0) else { return declared.clone() };
         let expanded = self.expand_aliases(declared, 0);
+        if self.names_class_of(&expanded, value) {
+            return value.clone();
+        }
         let Type::Union(parts) = &expanded else { return declared.clone() };
         let fits = |part: &&Type| self.value_kinds(&fun, part, false, 0).is_none_or(|part| part & kinds != 0);
         let kept: Vec<Type> = parts.iter().filter(fits).cloned().collect();
@@ -1734,6 +2214,22 @@ impl<'a> Infer<'a> {
             return declared.clone();
         }
         expanded.rebuilt(kept)
+    }
+
+    /// Whether `value` is of a class that `declared`, with its aliases expanded, names or that extends
+    /// one it names.
+    fn names_class_of(&self, declared: &Type, value: &Type) -> bool {
+        let Type::Named(class, _) = value else { return false };
+        if self.index.class(class, self.side).is_none() {
+            return false;
+        }
+        let parts = match declared {
+            Type::Union(parts) => parts.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        parts.iter().any(|part| {
+            matches!(part, Type::Named(name, _) if self.index.class(name, self.side).is_some() && self.class_extends(class, name))
+        })
     }
 
     /// The type of the name at `index` of a `local` statement. A name that takes what a call returns,
@@ -2219,6 +2715,14 @@ impl<'a> Infer<'a> {
         statement_at(self.ctx.chunk, anchor).map_or(Type::Unknown, |stmt| self.doc_self(stmt, func))
     }
 
+    /// The type that the `---@param self` line of the doc comment at `anchor` gives the `self` of a
+    /// method, as `---@param self LoafWrapperClientZone` above `function Zone:_InitClientZone()` does,
+    /// whatever type the table it is defined on, or a field it is defined for, gives it.
+    pub(crate) fn declared_self(&self, anchor: u32) -> Option<Type> {
+        let doc = self.ctx.doc_at(anchor);
+        doc.params.iter().find(|param| param.name == "self").map(|param| param.ty.clone())
+    }
+
     /// The type of the `self` of a function defined with `:`: a value of the table it is defined on,
     /// or a string for a method added to the `string` library, which strings call.
     fn self_type(&self, name: &FuncName) -> Type {
@@ -2248,7 +2752,9 @@ impl<'a> Infer<'a> {
                 Type::Unknown
             };
         }
-        self.expr(first).as_fun().and_then(|f| f.returns.get(index).cloned()).unwrap_or_default()
+        // The loop ends when the iterator returns `nil` first, so the first variable never holds it,
+        // and lua-language-server leaves it out of the others too.
+        self.expr(first).as_fun().and_then(|f| f.returns.get(index).map(Type::without_nil)).unwrap_or_default()
     }
 
     /// `pairs({ 'male', 'female' })`: nothing else can reach a table built in the call, so its keys
@@ -2707,6 +3213,16 @@ impl<'a> Infer<'a> {
         let (held, owners): (Vec<&Type>, Vec<&Type>) =
             parts.iter().partition(|part| !matches!(part, Type::GlobalTable(_)));
         Type::union(held.into_iter().cloned().chain([class]).chain(owners.into_iter().cloned()))
+    }
+
+    /// What a table that `setmetatable` gives `metatable` is an instance of, as `instance_type` takes
+    /// it: the class that the `__index` of the metatable gives, or the instances of its tables.
+    pub(crate) fn instances_made_by(&self, metatable: &Expr) -> Option<Type> {
+        match self.passed_index(metatable) {
+            index if index.is_unknown() => None,
+            index @ Type::Named(..) => Some(index),
+            other => Some(instances_of(other)),
+        }
     }
 
     /// The tables that the `__index` of the metatable passed to a `setmetatable` call as `metatable`
@@ -3176,6 +3692,49 @@ impl<'a> Infer<'a> {
         })
     }
 
+    /// Whether `call` reaches its function through `exports`, as `exports.res:Fn()` does.
+    pub fn calls_through_exports(&self, call: &Expr) -> bool {
+        let mut root = match &call.kind {
+            ExprKind::Call { callee, .. } => &**callee,
+            ExprKind::MethodCall { base, .. } => &**base,
+            _ => return false,
+        };
+        while let ExprKind::Field { base, .. } | ExprKind::Index { base, .. } = &root.unparen().kind {
+            root = base;
+        }
+        let ExprKind::Name(name) = &root.unparen().kind else { return false };
+        name.text == "exports" && matches!(self.ctx.resolution.resolve_at(name.span.start), Some(Resolved::Global(_)))
+    }
+
+    /// Whether the value of `expr` is what a call through `exports` returns, or a field of it, also
+    /// through a local that it initialises and that is not assigned again, as `local data =
+    /// exports.qbx_core:GetPlayerData()` is: the types of another resource, which
+    /// lua-language-server does not see.
+    pub fn comes_from_exports(&self, expr: &Expr) -> bool {
+        self.comes_from_exports_at(expr, 0)
+    }
+
+    fn comes_from_exports_at(&self, expr: &Expr, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match &expr.unparen().kind {
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => self.calls_through_exports(expr),
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => self.comes_from_exports_at(base, depth + 1),
+            ExprKind::Name(name) => {
+                let Some(Resolved::Local(id)) = self.ctx.resolution.resolve_at(name.span.start) else { return false };
+                let local = self.ctx.resolution.local(id);
+                if local.refs.iter().any(|reference| reference.write) {
+                    return false;
+                }
+                let Some(Decl::Local { stmt, index }) = self.ctx.decl(local.decl.start) else { return false };
+                let StmtKind::Local { exprs, .. } = &stmt.kind else { return false };
+                exprs.get(*index).is_some_and(|value| self.comes_from_exports_at(value, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     /// How many values `call` gives, when each signature its function may use, and each set of
     /// values it lists, gives the same number of them and none ends with `...T`: the `1` of
     /// `tonumber(x)`. `None` when that is not known, or is none.
@@ -3187,6 +3746,14 @@ impl<'a> Infer<'a> {
         };
         if method.is_none() && matches!(base.dotted_path().as_deref(), Some("tonumber" | "tostring")) {
             return Some(1);
+        }
+        if method.is_none() && invoke::is_invoker(base) {
+            return invoke::returned(args).map(|values| values.len());
+        }
+        if method.is_none() && base.dotted_path().as_deref() == Some("table.unpack") {
+            if let Some(values) = self.unpacked(args) {
+                return (!values.is_empty()).then_some(values.len());
+            }
         }
         let fun = match self.sided_definition(base, method, &CallArgs::new(args)) {
             Some(fun) => fun?,
@@ -3218,6 +3785,9 @@ impl<'a> Infer<'a> {
             inferred: None,
             annotated: declared,
         };
+        if let Some(returned) = self.pattern_call(base, method, args) {
+            return returned;
+        }
         if method.is_none() {
             match (base.dotted_path().as_deref(), args.first()) {
                 (Some("require" | "lib.require" | "lib.load"), Some(arg)) => {
@@ -3225,6 +3795,12 @@ impl<'a> Infer<'a> {
                         // `require 'glm'` returns the built-in library, not a file of the resource.
                         if path == "glm" {
                             return only(self.global_type("glm"), false);
+                        }
+                        // A module that no file of the workspace provides, such as LuaJIT's `table.new`
+                        // that `pcall(require, 'table.new')` tries, is unknown, as lua-language-server
+                        // reads it. The lookup is noted, so a file added later re-indexes the call.
+                        if self.index.resolve_require(path, self.ctx.file).is_none() {
+                            return only(Type::Unknown, false);
                         }
                         return only(Type::Require(path.clone()), false);
                     }
@@ -3241,6 +3817,24 @@ impl<'a> Infer<'a> {
                     return only(ty, false);
                 }
                 (Some("tostring"), _) => return only(Type::String, true),
+                (Some(name @ ("pcall" | "xpcall")), Some(_)) => {
+                    if let Some(returned) = self.protected_call(args, if name == "pcall" { 1 } else { 2 }) {
+                        return returned;
+                    }
+                }
+                (Some("Citizen.InvokeNative" | "Citizen.InvokeNative2"), Some(_)) => {
+                    if let Some(values) = invoke::returned(args) {
+                        return Returned {
+                            values: values.into_iter().map(invoked_value).collect(),
+                            ..only(Type::Nil, true)
+                        };
+                    }
+                }
+                (Some("table.unpack"), Some(_)) => match self.unpacked(args) {
+                    Some(values) if values.is_empty() => return Returned { nothing: true, ..only(Type::Nil, true) },
+                    Some(values) => return Returned { values, ..only(Type::Nil, true) },
+                    None => {}
+                },
                 // `tonumber(n)` gives back a number it is given, and `nil` only for another value.
                 (Some("tonumber"), Some(arg)) if args.len() == 1 => {
                     let ty = match self.expr(arg).widen() {
@@ -3295,6 +3889,108 @@ impl<'a> Infer<'a> {
             nothing: false,
             inferred: fun.returns_inferred.then(|| bound(fun.explicit_returns.as_ref().unwrap_or(&fun.returns))),
             annotated: !fun.returns_inferred,
+        }
+    }
+
+    /// What `pcall(f, ...)` and `xpcall(f, handler, ...)` return: `true` and what calling `f` with
+    /// the arguments after the first `skip` returns, or `false` and the error. Each value takes the
+    /// type of what `f` returns there, as lua-language-server reads it, and the error is `any` when
+    /// `f` returns nothing. `None` when what `f` returns is not known.
+    fn protected_call(&self, args: &[Expr], skip: usize) -> Option<Returned> {
+        let called = self.call_values(args.first()?, None, args.get(skip..).unwrap_or_default());
+        if called.values.iter().all(Type::is_unknown) && !called.nothing {
+            return None;
+        }
+        let returned = if called.nothing { Vec::new() } else { called.values };
+        let after = |first: Type, values: &[Type]| std::iter::once(first).chain(values.iter().cloned()).collect();
+        // A function that returns nothing leaves the error alone after the status.
+        let values = if returned.is_empty() { vec![Type::Boolean, Type::Any] } else { after(Type::Boolean, &returned) };
+        Some(Returned {
+            values,
+            sets: vec![after(Type::BooleanLit(true), &returned), vec![Type::BooleanLit(false), Type::Any]],
+            declared: called.declared,
+            nothing: false,
+            inferred: called.inferred.map(|values| after(Type::Boolean, &values)),
+            annotated: called.annotated,
+        })
+    }
+
+    /// What `table.unpack(list, i, j)` returns when `list` is a vector or a tuple: the parts of a
+    /// vector, each a `number`, which the runtime gives whatever `i` and `j` are, as
+    /// `table.unpack(coords)` gives the `x`, `y` and `z` of a `vector3`, or the items of a tuple
+    /// from `i` through `j`, when each is left out or written as an integer, as `[number, string]`
+    /// gives a `number` and a `string`. `None` for any other list.
+    fn unpacked(&self, args: &[Expr]) -> Option<Vec<Type>> {
+        let items = match self.expand_aliases(&self.expr(args.first()?), 0).without_nil() {
+            Type::Named(name, _) => {
+                let parts = match name.as_str() {
+                    "vector2" => 2,
+                    "vector3" => 3,
+                    "vector4" | "quat" => 4,
+                    _ => return None,
+                };
+                return Some(vec![Type::Number; parts]);
+            }
+            Type::Tuple(items) => items,
+            _ => return None,
+        };
+        let bound = |index: usize, default: i64| match args.get(index).map(|arg| &arg.unparen().kind) {
+            None | Some(ExprKind::Nil) => Some(default),
+            Some(ExprKind::Number(NumberValue::Int(bound))) => Some(*bound),
+            Some(_) => None,
+        };
+        let (first, last) = (bound(1, 1)?, bound(2, items.len() as i64)?);
+        // A range too long to list value by value.
+        if last - first >= 256 {
+            return None;
+        }
+        let item = |at: i64| usize::try_from(at - 1).ok().and_then(|at| items.get(at).cloned());
+        Some((first..=last).map(|at| item(at).unwrap_or(Type::Nil)).collect())
+    }
+
+    /// What `string.match`, `string.find` and `string.gmatch` return for a pattern written as a
+    /// literal, called on `string` or as a method of a string: the values of its captures, each a
+    /// `string`, or an `integer` for a position capture `()`. `match` and `gmatch` give the whole
+    /// match for a pattern without captures, and `find` gives the positions of the match first.
+    /// `match` and `find` return all of them, or `nil` alone when nothing matches; the iterator of
+    /// `gmatch` returns them for each match.
+    fn pattern_call(&self, base: &Expr, method: Option<&Name>, args: &[Expr]) -> Option<Returned> {
+        let (name, pattern_at) = match method {
+            Some(method) if self.expr(base).widen() == Type::String => (method.text.to_string(), 0),
+            Some(_) => return None,
+            None => (base.dotted_path()?.strip_prefix("string.")?.to_string(), 1),
+        };
+        let captures = pattern_captures(args.get(pattern_at)?.as_string()?)?;
+        let declared = |values: Vec<Type>, sets: Vec<Vec<Type>>| Returned {
+            values,
+            sets,
+            declared: true,
+            nothing: false,
+            inferred: None,
+            annotated: true,
+        };
+        let found = |values: Vec<Type>| {
+            let optional = values.iter().map(|value| value.clone().optional()).collect();
+            declared(optional, vec![values, vec![Type::Nil]])
+        };
+        let whole_match = |captures: Vec<Type>| if captures.is_empty() { vec![Type::String] } else { captures };
+        match name.as_str() {
+            "match" => Some(found(whole_match(captures))),
+            "find" => {
+                // `plain` turns the pattern into text to look for, which has no captures.
+                let plain = match args.get(pattern_at + 2).map(|arg| &arg.unparen().kind) {
+                    None | Some(ExprKind::Nil | ExprKind::False) => false,
+                    Some(ExprKind::True) => true,
+                    Some(_) => return None,
+                };
+                let captures = if plain { Vec::new() } else { captures };
+                Some(found([Type::Integer, Type::Integer].into_iter().chain(captures).collect()))
+            }
+            "gmatch" => {
+                let iterator = FunType { returns: whole_match(captures), ..FunType::default() };
+                Some(declared(vec![Type::Fun(Arc::new(iterator))], Vec::new()))
+            }
+            _ => None,
         }
     }
 
@@ -3454,11 +4150,7 @@ impl<'a> Infer<'a> {
             Type::Array(inner) => {
                 self.unify(fun, inner, &self.key_value_types(arg, true).1, returned, bound, depth + 1);
             }
-            Type::Union(types) => {
-                for part in types.iter().filter(|t| !matches!(t, Type::Nil)) {
-                    self.unify(fun, part, &arg.without_nil(), returned, bound, depth + 1);
-                }
-            }
+            Type::Union(types) => self.unify_union(fun, types, arg, returned, bound, depth),
             Type::Fun(expected) => {
                 if let Some(given) = arg.as_fun() {
                     for (want, got) in expected.returns.iter().zip(&given.returns) {
@@ -3468,6 +4160,73 @@ impl<'a> Infer<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Matches the types of a union parameter against the types of its argument, as TypeScript does.
+    /// A type of the parameter takes the types of the argument it names, or that bind a generic in
+    /// it, and a bare generic takes the others: `T` of `T|string` is the `number` of a
+    /// `string|number`, whatever order the union is written in. With nothing left it stays unbound,
+    /// where TypeScript binds it to the whole argument: a function that decodes a `T|string` gives
+    /// no `string` for one that holds JSON.
+    fn unify_union(
+        &self,
+        fun: &FunType,
+        types: &[Type],
+        arg: &Type,
+        returned: bool,
+        bound: &mut Vec<(SmolStr, Type)>,
+        depth: u32,
+    ) {
+        let arg = arg.without_nil();
+        let given = self.expand_aliases(&arg, 0);
+        let members = match &given {
+            Type::Union(parts) => &parts[..],
+            one => std::slice::from_ref(one),
+        };
+        let (bare, others): (Vec<&Type>, Vec<&Type>) = types
+            .iter()
+            .filter(|ty| !matches!(ty, Type::Nil))
+            .partition(|ty| matches!(ty, Type::Named(name, args) if args.is_empty() && self.is_generic(fun, name)));
+        let mut taken = vec![false; members.len()];
+        for part in others {
+            let binds = self.can_bind(fun, part);
+            let takes = |member: &Type| match binds {
+                true => {
+                    let mut trial = Vec::new();
+                    self.unify(fun, part, member, returned, &mut trial, depth + 1);
+                    !trial.is_empty()
+                }
+                false => self.names_member(part, member),
+            };
+            let matched: Vec<usize> = (0..members.len()).filter(|i| takes(&members[*i])).collect();
+            matched.iter().for_each(|i| taken[*i] = true);
+            if binds && !matched.is_empty() {
+                let matched = Type::union(matched.iter().map(|i| members[*i].clone()));
+                self.unify(fun, part, &matched, returned, bound, depth + 1);
+            }
+        }
+        let left: Vec<Type> =
+            members.iter().zip(&taken).filter(|(_, taken)| !**taken).map(|(m, _)| m.clone()).collect();
+        if left.is_empty() {
+            return;
+        }
+        let rest = if left.len() == members.len() { arg } else { Type::union(left) };
+        for part in bare {
+            self.unify(fun, part, &rest, returned, bound, depth + 1);
+        }
+    }
+
+    /// Whether `part`, a type of a union parameter, names `member`, a type of its argument: the same
+    /// type through aliases, or the type of a literal, with `integer` a `number`. A subclass is no
+    /// such type, so that the generic beside the class takes it.
+    fn names_member(&self, part: &Type, member: &Type) -> bool {
+        let part = self.expand_aliases(part, 0);
+        let parts = match &part {
+            Type::Union(parts) => &parts[..],
+            one => std::slice::from_ref(one),
+        };
+        let base = member.widen();
+        parts.iter().any(|part| *part == *member || *part == base || (*part == Type::Number && base == Type::Integer))
     }
 
     /// The type of a table constructor passed for `` `T`[] ``, whose strings name the classes `T`
@@ -3694,6 +4453,7 @@ impl<'a> Infer<'a> {
                 literals.typed += 1;
             }
             let Some(given) = given else { continue };
+            literals.classes += self.class_match(fun, &param.ty, given, 0);
             match self.literal_fit(fun, &param.ty, given, 0) {
                 Some(true) => {
                     literals.listed += 1;
@@ -3802,9 +4562,12 @@ impl<'a> Infer<'a> {
             Type::Function | Type::Fun(_) => kind::FUNCTION,
             Type::Thread | Type::Userdata => kind::OTHER,
             Type::Variadic(inner) => return self.value_kinds(fun, inner, param, depth + 1),
-            Type::Named(name, _) if self.is_generic(fun, name) || NATIVE_HANDLE_TYPES.contains(&name.as_str()) => {
-                return None
+            // A parameter of a generic type takes the values of its constraint, as `T: vector3`.
+            Type::Named(name, _) if self.is_generic(fun, name) => {
+                let bound = fun.generic_bounds.iter().find(|(generic, _)| generic == name.as_str());
+                return bound.and_then(|(_, bound)| self.value_kinds(fun, bound, param, depth + 1));
             }
+            Type::Named(name, _) if NATIVE_HANDLE_TYPES.contains(&name.as_str()) => return None,
             // Classes describe tables, and also userdata such as `vector3`.
             Type::Named(name, _) if self.index.class(name, self.side).is_some() => kind::TABLE | kind::OTHER,
             Type::Named(..) => match self.resolve_alias(ty) {
@@ -3819,6 +4582,56 @@ impl<'a> Infer<'a> {
                 kinds
             }
         })
+    }
+
+    /// How closely a parameter of type `param` names the class of an argument of type `given`: 2 when
+    /// it names that class and 1 when it names one of its parents, through aliases, unions and the
+    /// constraint of a generic, and 0 when it names neither or `given` is no class.
+    fn class_match(&self, fun: &FunType, param: &Type, given: &Type, depth: u32) -> usize {
+        let Type::Named(class, _) = given else { return 0 };
+        if depth > 8 || self.index.class(class, self.side).is_none() {
+            return 0;
+        }
+        match param {
+            Type::Named(name, _) if name == class => 2,
+            Type::Named(name, _) if self.is_generic(fun, name) => {
+                let bound = fun.generic_bounds.iter().find(|(generic, _)| generic == name.as_str());
+                bound.map_or(0, |(_, bound)| self.class_match(fun, bound, given, depth + 1))
+            }
+            Type::Named(name, _) if self.index.class(name, self.side).is_some() => {
+                usize::from(self.class_extends(class, name))
+            }
+            Type::Named(..) => match self.resolve_alias(param) {
+                Type::Named(..) => 0,
+                resolved => self.class_match(fun, &resolved, given, depth + 1),
+            },
+            Type::Union(types) => {
+                types.iter().map(|part| self.class_match(fun, part, given, depth + 1)).max().unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether the class `class` extends `ancestor` through the parents its declarations list.
+    fn class_extends(&self, class: &str, ancestor: &str) -> bool {
+        let mut visited: FxHashSet<SmolStr> = FxHashSet::default();
+        let mut pending = vec![SmolStr::new(class)];
+        while let Some(name) = pending.pop() {
+            if name == ancestor {
+                return true;
+            }
+            if visited.len() > 64 || !visited.insert(name.clone()) {
+                continue;
+            }
+            for (_, def) in self.index.class_defs(&name) {
+                for parent in &def.parent_types {
+                    if let Type::Named(parent, _) = parent {
+                        pending.push(SmolStr::new(parent.as_str()));
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// A name `fun` declares with `@generic`, or a short one such as `T` that is neither a class nor
@@ -3957,6 +4770,25 @@ impl<'a> Infer<'a> {
 
     pub fn member(&self, ty: &Type, name: &str) -> Option<MemberInfo> {
         self.guarded(|| {
+            // A field of a union holds what it holds in each of the types that have it, as
+            // lua-language-server reads it: `fields` of `TabA|TabB` is `FieldA[]|FieldB[]`. One whose
+            // type is unknown tells nothing next to the others.
+            let resolved = match ty {
+                Type::Named(..) | Type::Require(_) => Cow::Owned(self.resolve_alias(ty)),
+                _ => Cow::Borrowed(ty),
+            };
+            if let Type::Union(parts) = &*resolved {
+                let found: Vec<MemberInfo> = parts
+                    .iter()
+                    .filter(|part| !matches!(part, Type::Nil))
+                    .filter_map(|part| self.member(part, name))
+                    .collect();
+                let known = found.iter().filter(|member| !member.ty.is_unknown()).count();
+                let mut found = found.into_iter().filter(|member| known == 0 || !member.ty.is_unknown());
+                let first = found.next()?;
+                let types: Vec<Type> = std::iter::once(first.ty.clone()).chain(found.map(|member| member.ty)).collect();
+                return Some(MemberInfo { ty: Type::union(types), ..first });
+            }
             let mut found = self.members_matching(ty, Some(name));
             if found.is_empty() {
                 return indexed_field(name, self.index_value(ty, &Type::StringLit(SmolStr::new(name)), 0));
@@ -4103,18 +4935,7 @@ impl<'a> Infer<'a> {
                         out.extend(self.guarded(|| self.members_matching(&symbol.ty, filter)));
                     }
                 }
-                let typed = out.len();
-                for (file, symbol) in self.index.declared_export_members(resource, self.ctx.file) {
-                    if !wanted(&symbol.name) || out[..typed].iter().any(|m| m.name == symbol.name) {
-                        continue;
-                    }
-                    let declared = out[typed..].iter_mut().find(|m| m.name == symbol.name);
-                    match (declared.map(|m| &mut m.ty), &symbol.ty) {
-                        (Some(Type::Fun(fun)), Type::Fun(next)) => add_signature(fun, next),
-                        (Some(_), _) => {}
-                        (None, _) => out.push(member_from_symbol(file, symbol)),
-                    }
-                }
+                self.export_members(resource, filter, &mut out, 0);
                 let declared: FxHashSet<SmolStr> = out.iter().map(|m| m.name.clone()).collect();
                 for (file, symbol) in self.index.exports_of(resource, filter) {
                     if !declared.contains(&symbol.name) {
@@ -4126,6 +4947,25 @@ impl<'a> Infer<'a> {
             _ => {}
         }
         out
+    }
+
+    /// Adds to `out` what the files that describe the exports of `resource` set on them, as
+    /// `function exports.qbx_core:GetCid(source) end` does. The members of `out` from `start` on win
+    /// over those of the same name, and a method set in several of these files takes the signatures
+    /// of each.
+    fn export_members(&self, resource: &str, filter: Option<&str>, out: &mut Vec<MemberInfo>, start: usize) {
+        let typed = out.len();
+        for (file, symbol) in self.index.declared_export_members(resource, self.ctx.file) {
+            if filter.is_some_and(|f| f != symbol.name) || out[start..typed].iter().any(|m| m.name == symbol.name) {
+                continue;
+            }
+            let declared = out[typed..].iter_mut().find(|m| m.name == symbol.name);
+            match (declared.map(|m| &mut m.ty), &symbol.ty) {
+                (Some(Type::Fun(fun)), Type::Fun(next)) => add_signature(fun, next),
+                (Some(_), _) => {}
+                (None, _) => out.push(member_from_symbol(file, symbol)),
+            }
+        }
     }
 
     /// The members of the tables `owner` names, and of the tables they fall back on through the
@@ -4346,7 +5186,14 @@ impl<'a> Infer<'a> {
             }
         }
         let fields = out.len() > own;
+        // A field the class declares itself hides those of the same name its parents declare.
+        let declared: Vec<SmolStr> = out[own..].iter().map(|member| member.name.clone()).collect();
         self.owner_members(name, filter, out);
+        // The exports of a resource that `---@class` above `exports.qbx_core = {}` declares are its
+        // table too.
+        for resource in self.index.export_tables_of(name, self.ctx.file) {
+            self.export_members(&resource, filter, out, own);
+        }
         // The functions its fields declare take the signatures of the methods set on its table.
         if fields {
             self.merge_definitions(&name.text, &mut out[own..]);
@@ -4357,6 +5204,7 @@ impl<'a> Infer<'a> {
                 member.ty = substitute(&member.ty, &bindings);
             }
         }
+        let inherited = out.len();
         for (_, parent) in bound_parents(&defs, args) {
             match parent {
                 Type::Named(parent, args) => self.class_members(&parent, &args, filter, out, visited, depth + 1),
@@ -4364,7 +5212,25 @@ impl<'a> Infer<'a> {
                 _ => {}
             }
         }
+        if !declared.is_empty() && out.len() > inherited {
+            let parents = out.split_off(inherited);
+            out.extend(parents.into_iter().filter(|member| !declared.contains(&member.name)));
+        }
     }
+}
+
+/// Whether reading a field from a value of `ty` raises an error, as it does for a number or a boolean.
+fn has_no_fields(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Boolean
+            | Type::BooleanLit(_)
+            | Type::Number
+            | Type::Integer
+            | Type::IntLit(_)
+            | Type::Handle(_)
+            | Type::Thread
+    )
 }
 
 /// Whether a declaration of a global as `ty` tells what the global holds. `Zone = nil` declares a
@@ -4640,6 +5506,7 @@ fn substitute_fun(fun: &FunType, generics: &[(SmolStr, Type)]) -> FunType {
         is_method: fun.is_method,
         lists_receiver: fun.lists_receiver,
         generics: fun.generics.iter().filter(unbound).cloned().collect(),
+        generic_bounds: fun.generic_bounds.iter().filter(|(name, _)| unbound(&name)).cloned().collect(),
         overloads: fun.overloads.iter().map(|overload| Arc::new(substitute_fun(overload, generics))).collect(),
         side: fun.side,
         callback: fun.callback.clone(),
@@ -4925,6 +5792,19 @@ pub fn assigned_value(
     }
 }
 
+/// The type of a value that a call of `Citizen.InvokeNative` returns: the result of the native as an
+/// integer, or `false` for 0, unless a marker asks for it as another value.
+fn invoked_value(value: invoke::ReturnedValue) -> Type {
+    match value {
+        invoke::ReturnedValue::Default => Type::union([Type::Integer, Type::BooleanLit(false)]),
+        invoke::ReturnedValue::As(invoke::Value::Integer) => Type::Integer,
+        invoke::ReturnedValue::As(invoke::Value::Float) => Type::Number,
+        invoke::ReturnedValue::As(invoke::Value::String) => Type::String,
+        invoke::ReturnedValue::As(invoke::Value::Vector) => Type::named("vector3"),
+        invoke::ReturnedValue::As(invoke::Value::Object) => Type::Any,
+    }
+}
+
 /// The value at `position` of `values`, the values an expression gives. A `...T` that ends them
 /// gives a `T` there and at each position after it, as `local job, grade = table.unpack(t)` does.
 pub fn value_at(mut values: Vec<Type>, position: usize) -> Option<Type> {
@@ -5082,4 +5962,56 @@ fn passed_functions(expr: &Expr) -> Vec<&FuncBody> {
             _ => None,
         })
         .collect()
+}
+
+/// The value each capture of a Lua pattern gives, in order: an `integer` for a position capture
+/// `()` and a `string` for any other. `None` for a malformed pattern, which Lua rejects.
+fn pattern_captures(pattern: &str) -> Option<Vec<Type>> {
+    let bytes = pattern.as_bytes();
+    let mut captures = Vec::new();
+    let mut open = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        i = match bytes[i] {
+            b'%' => match bytes.get(i + 1)? {
+                b'b' if i + 3 < bytes.len() => i + 4,
+                b'b' => return None,
+                b'f' if bytes.get(i + 2) == Some(&b'[') => pattern_set_end(bytes, i + 2)?,
+                b'f' => return None,
+                _ => i + 2,
+            },
+            b'[' => pattern_set_end(bytes, i)?,
+            b'(' if bytes.get(i + 1) == Some(&b')') => {
+                captures.push(Type::Integer);
+                i + 2
+            }
+            b'(' => {
+                captures.push(Type::String);
+                open += 1;
+                i + 1
+            }
+            b')' => {
+                open = open.checked_sub(1)?;
+                i + 1
+            }
+            _ => i + 1,
+        };
+    }
+    (open == 0).then_some(captures)
+}
+
+/// Where the set `[...]` starting at `start` of a Lua pattern ends, as Lua's `classEnd` finds it: a
+/// `]` right after the `[` or `[^` belongs to the set, and so does one escaped as `%]`.
+fn pattern_set_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'^') {
+        i += 1;
+    }
+    loop {
+        let byte = *bytes.get(i)?;
+        i += if byte == b'%' { 2 } else { 1 };
+        if *bytes.get(i)? == b']' {
+            return Some(i + 1);
+        }
+    }
 }

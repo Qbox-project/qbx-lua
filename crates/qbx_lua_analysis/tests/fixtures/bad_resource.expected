@@ -28,6 +28,7 @@ client/main.lua:34:5 warning unreachable-code
 client/main.lua:37:1 warning missing-parameter
 client/main.lua:38:23 warning redundant-parameter
 client/main.lua:40:9 warning count-down-loop
+client/main.lua:45:5 error loop-variable-reassign
 fxmanifest.lua:8:1 warning manifest/unknown-directive
 fxmanifest.lua:14:15 warning manifest/missing-file
 server/main.lua:3:11 warning fivem/source-after-yield
@@ -37,7 +38,6 @@ server/main.lua:8:24 warning unbalanced-assignments
 server/main.lua:9:5 warning unbalanced-assignments
 server/main.lua:13:1 warning deprecated
 server/main.lua:24:16 info manifest/missing-dependency
-server/main.lua:24:16 hint qbox/legacy-core-object
 shared/config.lua:3:1 warning self-assignment
 shared/config.lua:4:1 warning lowercase-global
 shared/config.lua:13:11 warning duplicate-doc-alias

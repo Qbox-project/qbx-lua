@@ -395,7 +395,7 @@ fn reference_details_return_documentation_and_safe_lua_insertion_text() {
     assert_eq!(detail["side"], "shared");
     assert_eq!(detail["namespace"], "ENTITY");
     assert_eq!(detail["hash"], "0x3FEF770D40960D5A");
-    assert_eq!(detail["signature"], "function GetEntityCoords(entity: Entity, alive: boolean): vector3");
+    assert_eq!(detail["signature"], "function GetEntityCoords(entity: Entity, alive?: boolean): vector3");
     assert_eq!(
         detail["parameters"],
         json!([{ "name": "entity", "type": "Entity" }, { "name": "alive", "type": "boolean" }])
@@ -535,7 +535,7 @@ fn hover_shows_types_docs_and_natives() {
 
     let (l, c) = pos(&text, "GetEntityCoords", 3);
     let hover = client.hover_text(CLIENT, l, c);
-    assert!(hover.contains("function GetEntityCoords(entity: Entity, alive: boolean): vector3"), "{hover}");
+    assert!(hover.contains("function GetEntityCoords(entity: Entity, alive?: boolean): vector3"), "{hover}");
     assert!(hover.contains("native"), "{hover}");
 
     let (l, c) = pos(&text, "garage:getVehicleCount", 8);
@@ -1153,7 +1153,8 @@ end
         ("flagged", &["flagged: string\n"]),
         ("flag in", &["flag: integer|boolean"]),
         ("k1", &["k1: string"]),
-        ("v1", &["coords: vector3", "type GarageKind ="]),
+        // A value of several classes lists none of their fields.
+        ("v1", &["v1: GarageKind|GaragePoint|Garage\n", "type GarageKind ="]),
         ("k2", &["k2: integer|string"]),
         ("v2", &["v2: string|integer"]),
         ("k3", &["k3: string"]),
@@ -2006,6 +2007,131 @@ AwaitServerCallback('add', 'one', 2)
 }
 
 #[test]
+fn callback_payloads_start_after_what_the_wrapper_supplies() {
+    const SHARED: &str = "myresource/shared/config.lua";
+    let mut client = Client::start(fixture_root());
+    client.open_with(
+        SHARED,
+        "\
+---@callback register
+---@param event string
+---@param handler fun(source: integer, phoneNumber: string, ...): ...
+function BaseCallback(event, handler) end
+
+---@callback register
+---@param event string
+---@param handler fun(...): ...
+function RegisterLooseCallback(event, handler) end
+
+---@callback register
+---@param event string
+---@param handler fun(source: integer, data: table): ...
+function RegisterDataCallback(event, handler) end
+
+---@callback register
+---@param event string
+---@param handler fun(ped: integer, ...): ...
+function RegisterClientCallback(event, handler) end
+
+---@callback await
+---@param event string
+---@param ... any
+function AwaitServerCallback(event, ...) end
+
+---@callback await
+---@param event string
+---@param source integer
+---@param ... any
+function AwaitClientCallback(event, source, ...) end
+",
+    );
+    let server = "\
+---@param name string
+---@return boolean
+BaseCallback('setName', function(source, phoneNumber, name) return true end)
+
+BaseCallback('forward', function(source, ...) end)
+RegisterLooseCallback('open', function(...) end)
+
+---@param name string
+RegisterLooseCallback('loose', function(source, name) end)
+
+---@param data table
+RegisterDataCallback('data', function(source, data) end)
+
+AwaitClientCallback('seat', 1)
+AwaitClientCallback('seat', 1, 2)
+";
+    client.open_with(SERVER, server);
+    let text = "\
+---@param index integer
+RegisterClientCallback('seat', function(ped, index) end)
+
+local set = AwaitServerCallback('setName', 'Bob')
+AwaitServerCallback('setName')
+AwaitServerCallback('setName', '555', 'Bob')
+AwaitServerCallback('forward', 1, 2, 3)
+AwaitServerCallback('open', 1, 2)
+AwaitServerCallback('loose', 'Bob')
+AwaitServerCallback('loose')
+AwaitServerCallback('data', {})
+AwaitServerCallback('data')
+";
+    client.open_with(CLIENT, text);
+
+    let missing = |source: &str, needle: &str, message: &str| {
+        ("missing-parameter".to_string(), pos(source, needle, 0).0 as u64, message.to_string())
+    };
+    assert_eq!(
+        findings(&mut client, CLIENT, &["missing-parameter"]),
+        [
+            missing(
+                text,
+                "AwaitServerCallback('setName')",
+                "Callback 'setName' is called with 0 arguments, but needs 1; 'name' (string) will be nil"
+            ),
+            missing(
+                text,
+                "AwaitServerCallback('loose')",
+                "Callback 'loose' is called with 0 arguments, but needs 1; 'name' (string) will be nil"
+            ),
+            missing(
+                text,
+                "AwaitServerCallback('data')",
+                "Callback 'data' is called with 0 arguments, but needs 1; 'data' (table) will be nil"
+            ),
+        ],
+        "the wrapper passes `phoneNumber` itself, and the server passes the player whether or not the handler type \
+         names it; a handler type without `...` names no payload start"
+    );
+    assert_eq!(
+        findings(&mut client, CLIENT, &["redundant-parameter"]),
+        [(
+            "redundant-parameter".to_string(),
+            pos(text, "AwaitServerCallback('setName', '555'", 0).0 as u64,
+            "Callback 'setName' is called with 2 arguments, but its handler takes at most 1".to_string()
+        )],
+        "a handler's own `...` still takes the payload"
+    );
+    assert_eq!(
+        findings(&mut client, SERVER, &["missing-parameter"]),
+        [missing(
+            server,
+            "AwaitClientCallback('seat', 1)",
+            "Callback 'seat' is called with 0 arguments, but needs 1; 'index' (integer) will be nil"
+        )],
+        "a wrapper on the client supplies what its handler type names too"
+    );
+
+    let (l, c) = pos(text, "'Bob')", 0);
+    let result = client.request("textDocument/signatureHelp", client.position_params(CLIENT, l, c));
+    assert_eq!(result["signatures"][0]["label"], "AwaitServerCallback(event: string, name: string): boolean");
+    let (l, c) = pos(text, "setName", 3);
+    let hover = client.hover_text(CLIENT, l, c);
+    assert!(hover.contains("name: string") && !hover.contains("phoneNumber"), "{hover}");
+}
+
+#[test]
 fn new_files_register_callbacks_through_wrappers_of_other_files() {
     const NEW: &str = "myresource/callback-test.lua";
     let mut client = Client::start(fixture_root());
@@ -2827,6 +2953,67 @@ end
 }
 
 #[test]
+fn functions_that_runtime_functions_run_right_away_keep_the_narrowing() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Probe.Call
+---@field onKeypad? fun(key: string)
+
+---@type Probe.Call?
+local call
+
+function EndProbeCall()
+    call = nil
+end
+
+function ProbeKeypad(key)
+    if not call then return end
+    if not call.onKeypad then return end
+    Citizen.CreateThreadNow(function()
+        call.onKeypad(key) -- now
+    end)
+    Citizen.CreateThreadNow(function()
+        Wait(0)
+        call.onKeypad(key) -- waited
+    end)
+    CreateThread(function()
+        call.onKeypad(key) -- later
+    end)
+    pcall(function() call.onKeypad(key) end) -- protected
+    xpcall(print, function() call.onKeypad(key) end) -- handled
+    table.sort({ 'a', 'b' }, function(a, b)
+        call.onKeypad(a) -- sorted
+        return a < b
+    end)
+    local text = ('ab'):gsub('a', function(found)
+        call.onKeypad(found) -- replaced
+        return found
+    end)
+    print(text, string.gsub('ab', 'b', function(found) call.onKeypad(found) end)) -- gsub
+end
+";
+    client.open_with(CLIENT, text);
+    let finding = |needle: &str, name: &str, ty: &str| {
+        let message = format!("`{name}` may be nil: its type here is `{ty}`");
+        ("need-check-nil".to_string(), pos(text, needle, 0).0 as u64, message)
+    };
+    let call = |needle: &str| finding(needle, "call", "Probe.Call?");
+    let keypad = |needle: &str| finding(needle, "call.onKeypad", "(fun(key: string))?");
+    assert_eq!(
+        findings(&mut client, CLIENT, &["need-check-nil"]),
+        [call("-- later")],
+        "`pcall`, `xpcall`, `table.sort`, `gsub` and `Citizen.CreateThreadNow` run their functions before \
+         anything else may assign `call`, while `CreateThread` runs it later"
+    );
+    client.set_strict(true);
+    assert_eq!(
+        findings(&mut client, CLIENT, &["need-check-nil"]),
+        [keypad("-- waited"), call("-- waited"), keypad("-- later"), call("-- later")],
+        "with `strict`, a function that `Citizen.CreateThreadNow` runs goes on later once it yields"
+    );
+}
+
+#[test]
 fn functions_that_runtime_functions_run_later_leave_the_narrowing_alone() {
     let mut client = Client::start(fixture_root());
     let text = "\
@@ -3183,6 +3370,321 @@ check()
 }
 
 #[test]
+fn guards_narrow_globals_as_lua_language_server_does() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Probe.Upload
+---@field player? { identifier: string }
+
+---@type string?
+ProbeTabletId = nil
+
+local function other() end
+
+---@param upload Probe.Upload
+local function check(upload)
+    if ProbeTabletId then
+        upload.player = { identifier = ProbeTabletId } -- held
+    end
+    if ProbeTabletId then
+        other()
+        upload.player = { identifier = ProbeTabletId } -- called
+    end
+    if ProbeTabletId then
+        Wait(0)
+        upload.player = { identifier = ProbeTabletId } -- waited
+    end
+    if ProbeTabletId then
+        CreateThread(function()
+            upload.player = { identifier = ProbeTabletId } -- later
+        end)
+    end
+    if ProbeTabletId then
+        ProbeTabletId = nil
+        upload.player = { identifier = ProbeTabletId } -- assigned
+    end
+    if ProbeTabletId ~= nil then
+        upload.player = { identifier = ProbeTabletId } -- compared
+    end
+    if type(ProbeTabletId) == 'string' then
+        upload.player = { identifier = ProbeTabletId } -- kind
+    end
+    upload.player = { identifier = ProbeTabletId } -- unguarded
+    if not ProbeTabletId then return end
+    upload.player = { identifier = ProbeTabletId } -- returned
+end
+check({})
+";
+    client.open_with(CLIENT, text);
+    for (needle, expected) in [
+        ("ProbeTabletId } -- held", "ProbeTabletId: string\n"),
+        ("ProbeTabletId } -- waited", "ProbeTabletId: string\n"),
+        ("ProbeTabletId } -- assigned", "ProbeTabletId: string?\n"),
+        ("ProbeTabletId } -- unguarded", "ProbeTabletId: string?\n"),
+        ("ProbeTabletId } -- returned", "ProbeTabletId: string\n"),
+    ] {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+    let line = |needle: &str| pos(text, needle, 0).0 as u64;
+    let mismatch = |needle: &str| {
+        let message = "Cannot assign `string?` to field `identifier` of type `string`".to_string();
+        ("assign-type-mismatch".to_string(), line(needle), message)
+    };
+    assert_eq!(
+        findings(&mut client, CLIENT, &["assign-type-mismatch"]),
+        [mismatch("-- assigned"), mismatch("-- unguarded")],
+        "the guards hold through calls, yields and functions created after them, as lua-language-server reads them"
+    );
+    client.set_strict(true);
+    assert_eq!(
+        findings(&mut client, CLIENT, &["assign-type-mismatch"]),
+        [mismatch("-- waited"), mismatch("-- later"), mismatch("-- assigned"), mismatch("-- unguarded")],
+        "with `strict`, another thread or a function that runs later may find the global holding anything"
+    );
+}
+
+#[test]
+fn globals_that_annotations_declare_are_checked_as_declared() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@param s string
+local function needsString(s) end
+
+---@type string?
+ProbeTabletId = nil
+
+---@type string
+ProbeLabel = 'tablet'
+
+ProbeCount = 0
+
+RegisterNetEvent('probe:tablet', function(id, label)
+    ProbeTabletId = id
+    ProbeTabletId = 5 -- integer
+    ProbeLabel = nil -- cleared
+    ProbeLabel = label
+    ProbeCount = 'none' -- untyped
+end)
+
+local function useTablet()
+    needsString(ProbeTabletId) -- unguarded
+    if not ProbeTabletId then return end
+    needsString(ProbeTabletId) -- guarded
+    Wait(0)
+    needsString(ProbeTabletId) -- waited
+    CreateThread(function()
+        needsString(ProbeTabletId) -- later
+    end)
+    needsString(ProbeLabel)
+    needsString(ProbeCount) -- untyped
+end
+useTablet()
+
+RegisterNetEvent('probe:local', function()
+    if source == '' then return end
+    needsString(source)
+end)
+";
+    client.open_with(CLIENT, text);
+    // Hover takes the type that `---@type` declares too, rather than the `integer` the handler assigns.
+    for (needle, expected) in [
+        ("ProbeTabletId) -- unguarded", "ProbeTabletId: string?\n"),
+        ("ProbeTabletId) -- guarded", "ProbeTabletId: string\n"),
+    ] {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+    let line = |needle: &str| pos(text, needle, 0).0 as u64;
+    let argument = |needle: &str| {
+        let message = "Cannot assign `string?` to parameter `s` of type `string`".to_string();
+        ("param-type-mismatch".to_string(), line(needle), message)
+    };
+    let stored = |needle: &str, given: &str, name: &str, ty: &str| {
+        let message = format!("Cannot assign `{given}` to `{name}` of type `{ty}`");
+        ("assign-type-mismatch".to_string(), line(needle), message)
+    };
+    let codes = ["param-type-mismatch", "assign-type-mismatch", "impossible-comparison"];
+    assert_eq!(
+        findings(&mut client, CLIENT, &codes),
+        [argument("-- unguarded")],
+        "as lua-language-server reads them, a global takes the type its `---@type` declares, which the guards \
+         narrow, and what it is given elsewhere is not checked; the `integer` that the runtime stubs give \
+         `source`, which a local event sets to `''`, is not checked"
+    );
+    client.set_strict(true);
+    assert_eq!(
+        findings(&mut client, CLIENT, &codes),
+        [
+            stored("-- integer", "integer", "ProbeTabletId", "string?"),
+            stored("-- cleared", "nil", "ProbeLabel", "string"),
+            argument("-- unguarded"),
+            argument("-- waited"),
+            argument("-- later"),
+        ],
+        "with `strict`, as TypeScript checks a declared variable, every assignment is checked, and the guards \
+         hold until the code yields"
+    );
+}
+
+#[test]
+fn editor_features_show_the_types_that_strict_checks() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Probe.Call
+---@field onKeypad fun(key: string)
+
+---@alias Probe.TabType 'home'|'reports'
+
+---@class Probe.HomeTab
+---@field type 'home'
+
+---@class Probe.ReportsTab
+---@field type 'reports'
+
+---@class Probe.AnyTab
+---@field type Probe.TabType
+
+---@type Probe.Call?
+local customCall
+
+---@type string?
+ProbeHoverId = nil
+
+RegisterNetEvent('probe:call', function(call, id)
+    customCall = call
+    ProbeHoverId = id
+end)
+
+local function keypad()
+    if not customCall or not ProbeHoverId then return end
+    Wait(0)
+    customCall.onKeypad(ProbeHoverId)
+end
+keypad()
+
+---@param tab Probe.HomeTab|Probe.ReportsTab|Probe.AnyTab
+local function show(tab)
+    if tab.type == 'reports' then
+        print(tab)
+    end
+end
+show({ type = 'home' })
+
+local row = { id = 1 }
+row.label = 'x'
+print(row.label)
+";
+    client.open_with(CLIENT, text);
+    let hover = |client: &mut Client, needle: &str, delta: u32| {
+        let (l, c) = pos(text, needle, delta);
+        client.hover_text(CLIENT, l, c)
+    };
+    let hovers = |client: &mut Client| {
+        [
+            hover(client, "customCall.onKeypad", 0),
+            hover(client, "ProbeHoverId)\nend", 0),
+            hover(client, "tab)\n    end", 0),
+        ]
+    };
+    let [call, id, tab] = hovers(&mut client);
+    assert!(call.contains("customCall: Probe.Call {"), "{call}");
+    assert!(id.contains("ProbeHoverId: string\n"), "{id}");
+    assert!(tab.contains("tab: Probe.ReportsTab"), "{tab}");
+    client.set_strict(true);
+    let [call, id, tab] = hovers(&mut client);
+    assert!(call.contains("customCall: Probe.Call?"), "the guard does not hold after the yield: {call}");
+    assert!(id.contains("ProbeHoverId: string?"), "{id}");
+    assert!(tab.contains("tab: Probe.ReportsTab|Probe.AnyTab"), "as TypeScript narrows: {tab}");
+    assert_eq!(
+        findings(&mut client, CLIENT, &["need-check-nil", "param-type-mismatch"]).len(),
+        2,
+        "the diagnostics read them so"
+    );
+
+    // Definitions still find a field that code sets through a local after its constructor, which
+    // the table does not have with `strict`.
+    let (l, c) = pos(text, "row.label)", 4);
+    let result = client.request("textDocument/definition", client.position_params(CLIENT, l, c));
+    let line = pos(text, "row.label = 'x'", 0).0 as u64;
+    assert_eq!(result[0]["range"]["start"]["line"].as_u64(), Some(line), "{result}");
+}
+
+#[test]
+fn functions_that_call_each_other_have_the_same_types_whichever_is_read_first() {
+    let mut client = Client::start(fixture_root());
+    client.set_strict(true);
+    let text = |entry: &str| {
+        format!(
+            "local strfind = string.find
+
+local function skip(str, pos)
+    return strfind(str, '%S', pos)
+end
+
+local parse, parseTable
+
+local function start(str)
+    return {entry}
+end
+
+parseTable = function(kind, str, first)
+    local tbl = {{}}
+    local pos = first + 1
+    while true do
+        local key, value, err
+        key, pos, err = parse(str, pos)
+        if err then return nil, pos, err end
+        if str == ':' then
+            value, pos, err = parse(str, pos)
+            tbl[key] = value
+        end
+        print(kind, tbl)
+    end
+end
+
+parse = function(str, pos)
+    pos = skip(str, pos)
+    if str == '{{' then
+        return parseTable('object', str, pos)
+    end
+    return nil, pos, 'no value'
+end
+
+local _, given = parseTable('object', '{{', 0)
+---@type boolean
+local probe = given
+print(start('{{'), probe)
+"
+        )
+    };
+    let mut seen = Vec::new();
+    for (version, entry) in ["parse(str, 1)", "parseTable('object', str, 0)"].into_iter().enumerate() {
+        let source = text(entry);
+        match version {
+            0 => client.open_with(CLIENT, &source),
+            _ => client.change(CLIENT, version as i32 + 1, &source),
+        }
+        let found = findings(&mut client, CLIENT, &["cast-local-type", "assign-type-mismatch"]);
+        let types: Vec<String> =
+            found.iter().filter_map(|(_, _, message)| message.split('`').nth(1)).map(str::to_string).collect();
+        assert_eq!(types.len(), 3, "{found:?}");
+        assert!(
+            types.iter().all(|ty| *ty == types[0]),
+            "`parseTable` returns the `pos` that `parse` gives it, entered from {entry}: {found:?}"
+        );
+        // A hover finds the types again, from the function it shows.
+        let (l, c) = pos(&source, "parseTable = function", 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(&format!("): nil, {}, ", types[0])), "{hover}");
+        seen.push((types, hover));
+    }
+    assert_eq!(seen[0], seen[1], "the cycle is found from `parse`, declared first, whichever is read first");
+}
+
+#[test]
 fn guards_narrow_the_fields_of_locals_until_something_may_change_them() {
     let mut client = Client::start(fixture_root());
     let text = "\
@@ -3411,6 +3913,67 @@ read()
 }
 
 #[test]
+fn reads_equal_to_a_value_that_is_never_nil_narrow_the_local() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Reader
+---@field job string?
+---@field name string
+
+---@param data Reader?
+---@param other Reader
+---@param third Reader?
+---@param job string
+---@param maybe string?
+---@param loose any
+local function read(data, other, third, job, maybe, loose)
+    if data?.job == job then
+        print(data) -- equal to a string
+    end
+    if job == data?.job then
+        print(data) -- string first
+    end
+    if data?.job == maybe then
+        print(data) -- equal to a nilable string
+    end
+    if data?.job == loose then
+        print(data) -- equal to any
+    end
+    if data?.job == other.name then
+        print(data) -- equal to a field
+    end
+    if data?.job ~= job then
+        print(data) -- differs
+        return
+    end
+    print(data) -- after differs
+    if maybe then
+        if third?.job == maybe then
+            print(third) -- narrowed before
+        end
+    end
+end
+read()
+";
+    client.open_with(CLIENT, text);
+    for (needle, expected) in [
+        ("data) -- equal to a string", "data: Reader {"),
+        ("data) -- string first", "data: Reader {"),
+        // A `nil` `maybe` equals the `nil` that `?.` gives for a `nil` `data`.
+        ("data) -- equal to a nilable string", "data: Reader? {"),
+        ("data) -- equal to any", "data: Reader? {"),
+        ("data) -- equal to a field", "data: Reader {"),
+        ("data) -- differs", "data: Reader? {"),
+        ("data) -- after differs", "data: Reader {"),
+        ("third) -- narrowed before", "third: Reader {"),
+    ] {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+}
+
+#[test]
 fn elseif_conditions_see_what_the_conditions_before_them_ruled_out() {
     let mut client = Client::start(fixture_root());
     let text = "\
@@ -3565,7 +4128,7 @@ print(60 - now.sec, os.time(now), os.time({ year = 2024, month = 1, day = '2' })
     for (needle, expected) in [
         ("err) -- failed", "err: string\n"),
         ("to + 1) -- found", "to: integer\n"),
-        ("capture = string", "capture: any"),
+        ("capture = string", "capture: string?"),
         ("now = os", "now: osdate"),
         ("utc = os", "utc: osdate"),
         ("formatted = os", "formatted: string\n"),
@@ -3576,6 +4139,196 @@ print(60 - now.sec, os.time(now), os.time({ year = 2024, month = 1, day = '2' })
     }
     let codes = ["need-check-nil", "cast-local-type", "param-type-mismatch", "missing-fields"];
     assert_eq!(findings(&mut client, SERVER, &codes), []);
+}
+
+#[test]
+fn table_unpack_gives_the_parts_of_a_vector_and_the_items_of_a_tuple() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+local coords = GetEntityCoords(PlayerPedId(), false)
+local x, y, z, w = table.unpack(coords)
+---@type [number, string, boolean]
+local tuple = { 1.0, 'a', true }
+local n, s, b, rest = table.unpack(tuple)
+local second, third = table.unpack(tuple, 2)
+local only = table.unpack(tuple, 3, 3)
+local part = table.unpack(vector2(1.0, 2.0), 2)
+print(x, y, z, w, n, s, b, rest, second, third, only, part)
+print(AddBlipForCoord(table.unpack(coords)))
+print(GetDistanceBetweenCoords(x, y, z, table.unpack(vector2(1.0, 2.0))))
+";
+    client.open_with(CLIENT, text);
+    for (needle, expected) in [
+        ("x, y", "local x: number\n"),
+        ("w = table", "local w: unknown\n"),
+        ("n, s", "local n: number\n"),
+        ("s, b", "local s: string\n"),
+        ("b, rest", "local b: boolean\n"),
+        ("rest = table", "local rest: unknown\n"),
+        ("second, third", "local second: string\n"),
+        ("third = table", "local third: boolean\n"),
+        ("only = table", "local only: boolean\n"),
+        // The runtime gives all the parts of a vector, whatever `i` and `j` are.
+        ("part = table", "local part: number\n"),
+    ] {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+    let (line, _) = pos(text, "GetDistanceBetweenCoords", 0);
+    let distance = |needs: usize| {
+        let message = format!(
+            "'GetDistanceBetweenCoords' is called with 5 arguments, but needs {needs}; 'z2' (number) will be nil"
+        );
+        [("missing-parameter".to_string(), line as u64, message)]
+    };
+    assert_eq!(findings(&mut client, CLIENT, &["missing-parameter"]), distance(6));
+    client.set_strict(true);
+    assert_eq!(findings(&mut client, CLIENT, &["missing-parameter"]), distance(7));
+}
+
+#[test]
+fn invoke_native_calls_the_native_of_its_hash() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+local ped = PlayerPedId()
+local coords = GetEntityCoords(ped, false)
+local found, groundZ = Citizen.InvokeNative(0xC906A7DAB05C8D2B, coords, Citizen.PointerValueFloat(), false, \
+                Citizen.ReturnResultAnyway())
+local name = Citizen.InvokeNative(0x6D0DE6A7B5DA71F8, PlayerId(), Citizen.ResultAsString())
+local plain = Citizen.InvokeNative(0x49733E92263139D1, GetVehiclePedIsIn(ped, false), 5.0)
+Citizen.InvokeNative(0xC906A7DAB05C8D2B, 1.0, 2.0, 3.0, 0.5)
+Citizen.InvokeNative(0xC906A7DAB05C8D2B, 1.0, 2.0, 3.0, Citizen.PointerValueInt())
+Citizen.InvokeNative(0x9A294B2138ABB884, 'prop_bin_01a', 1.0, 2.0, 3.0)
+Citizen.InvokeNative(0x49733E92263139D1, Citizen.PointerValueInt())
+SetVehicleOnGroundProperly(GetVehiclePedIsIn(ped, false), 5.0)
+local buffer = string.rep('x', 64)
+local tattoo = Citizen.InvokeNative(0xFF56381874F82086, 3, 1, buffer)
+Citizen.InvokeNative(0x2746BD9D88C5C5D0, 1, Citizen.PointerValueIntInitialized(0))
+print(found, groundZ, name, plain, tattoo)
+";
+    client.open_with(CLIENT, text);
+    // What the call returns follows the markers it is given.
+    for (needle, expected) in [
+        ("found, groundZ", "local found: integer|false\n"),
+        ("groundZ = Citizen", "local groundZ: number\n"),
+        ("name = Citizen", "local name: string\n"),
+        ("plain = Citizen", "local plain: integer|false\n"),
+    ] {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+    // A string passes a pointer to its data, as a struct buffer, and a handle is an integer.
+    let line = |needle: &str| pos(text, needle, 0).0 as u64;
+    let mismatch = |needle: &str, message: &str| ("param-type-mismatch".to_string(), line(needle), message.to_string());
+    assert_eq!(
+        findings(&mut client, CLIENT, &["param-type-mismatch"]),
+        [
+            mismatch("3.0, 0.5", "Parameter `groundZ` is a pointer to `number`: pass `Citizen.PointerValueFloat()`"),
+            mismatch(
+                "3.0, Citizen.PointerValueInt",
+                "Pointer `groundZ` holds a `number`, which `Citizen.PointerValueInt()` does not mark: pass \
+                 `Citizen.PointerValueFloat()`"
+            ),
+            mismatch(
+                "'prop_bin_01a'",
+                "Cannot pass a string to parameter `modelHash` of type `Hash` through `Citizen.InvokeNative`, which does \
+                 not hash it: pass `` `prop_bin_01a` ``"
+            ),
+            mismatch(
+                "0x49733E92263139D1, Citizen.PointerValueInt",
+                "Parameter `vehicle` of type `Vehicle` is no pointer, but `Citizen.PointerValueInt()` passes one"
+            ),
+        ]
+    );
+
+    // The hash shows the native it calls, with the parameter that only the game native takes.
+    let (l, c) = pos(text, "0x49733E92263139D1, GetVehicle", 2);
+    let hover = client.hover_text(CLIENT, l, c);
+    assert!(hover.contains("function SetVehicleOnGroundProperly(vehicle: Vehicle): boolean"), "{hover}");
+    assert!(hover.contains("The game native also takes `p1: number`"), "{hover}");
+    let (l, c) = pos(text, "0x49733E92263139D1, GetVehicle", 20);
+    let help = client.request("textDocument/signatureHelp", client.position_params(CLIENT, l, c));
+    let label = help["signatures"][0]["label"].as_str().unwrap_or_default();
+    assert!(label.contains("hash: integer, vehicle: Vehicle, p1?: number"), "{label}");
+    let documentation = help["signatures"][0]["documentation"]["value"].as_str().unwrap_or_default();
+    assert!(documentation.starts_with("Calls `SetVehicleOnGroundProperly`."), "{documentation}");
+
+    // The value that the Lua function drops can go through `Citizen.InvokeNative`, which the editor
+    // offers, though as no preferred fix, as it changes what the call does.
+    client.diagnostics_for(CLIENT);
+    let uri = client.uri(CLIENT).to_string();
+    let diagnostics = client.diagnostics[&uri].clone();
+    let (l, _) = pos(text, "SetVehicleOnGroundProperly(GetVehicle", 0);
+    let actions = client.request(
+        "textDocument/codeAction",
+        json!({ "textDocument": { "uri": uri }, "range": { "start": { "line": l, "character": 0 }, "end": { "line": l, "character": 0 } }, "context": { "diagnostics": diagnostics } }),
+    );
+    let fix = actions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["title"] == "Call through Citizen.InvokeNative")
+        .expect("the fix is offered");
+    assert_eq!(fix["isPreferred"], false);
+}
+
+#[test]
+fn table_keys_show_the_field_they_fill() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Thing
+---@field list number[] The numbers it holds
+---@field name string
+Thing = {}
+Thing.__index = Thing
+
+---@type Thing
+local typed = { list = {}, name = 'a' }
+
+---@param thing Thing
+local function use(thing) print(thing) end
+use({ list = {}, name = 'b' })
+
+---@return Thing
+local function make()
+    return { list = {}, name = 'c' }
+end
+
+---@return Thing
+function Thing:New()
+    local self = setmetatable({ list = {}, extra = 5 }, Thing)
+    return self -- instance
+end
+
+local plain = { list = {}, label = 'x' }
+---@type { size: integer }
+local shaped = { size = 1 }
+print(typed, make(), plain, shaped)
+";
+    client.open_with(CLIENT, text);
+    let hover = |client: &mut Client, needle: &str, delta: u32| {
+        let (l, c) = pos(text, needle, delta);
+        client.hover_text(CLIENT, l, c)
+    };
+    // Where the table is written declares what it has to be, or `setmetatable` makes it an instance.
+    for needle in ["list = {}, name = 'a'", "list = {}, name = 'b'", "list = {}, name = 'c'", "list = {}, extra"] {
+        let found = hover(&mut client, needle, 0);
+        assert!(found.contains("(field) Thing.list: number[]\n"), "{needle}: {found}");
+        assert!(found.contains("The numbers it holds"), "{needle}: {found}");
+    }
+    // A key that nothing declares has the type of its value, as lua-language-server shows it.
+    assert!(hover(&mut client, "extra = 5", 0).contains("(field) extra: integer = 5\n"));
+    assert!(hover(&mut client, "list = {}, label", 0).contains("(field) list: table\n"));
+    assert!(hover(&mut client, "label = 'x'", 0).contains("(field) label: string = 'x'\n"));
+    assert!(hover(&mut client, "size = 1", 0).contains("(field) size: integer\n"));
+
+    // An instance goes by its class, with the fields it declares as it declares them.
+    let instance = hover(&mut client, "self -- instance", 0);
+    assert!(instance.contains("local self: Thing {"), "{instance}");
+    assert!(instance.contains("list: number[],"), "{instance}");
+    assert!(instance.contains("extra: integer,"), "{instance}");
 }
 
 #[test]
@@ -3616,6 +4369,396 @@ print(build({}))
             "Field `extra` is not declared in `{ job: unknown, label: string }`".to_string()
         )]
     );
+}
+
+#[test]
+fn literal_fields_narrow_unions_of_the_types_that_declare_them() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@alias Test.TabType 'home'|'reports'|'users'
+
+---@class Test.BaseTab
+---@field type Test.TabType
+---@field label string
+
+---@class Test.HomeTab : Test.BaseTab
+---@field type 'home'
+
+---@class Test.ReportsTab : Test.BaseTab
+---@field type 'reports'
+---@field name string
+
+---@class Test.UnitsTab
+---@field type 'units'
+
+---@alias Test.AnyTab Test.BaseTab|Test.HomeTab|Test.ReportsTab|Test.UnitsTab
+
+---@param tab Test.ReportsTab
+local function useReports(tab) print(tab.name) end
+
+---@param tab Test.HomeTab
+local function useHome(tab) print(tab.label) end
+
+---@return Test.AnyTab?
+local function get() end
+
+local tab = get()
+if not tab or tab.type ~= 'reports' then
+    return
+end
+useReports(tab)
+
+---@param other Test.HomeTab|Test.ReportsTab
+local function both(other)
+    if other.type == 'reports' then
+        useReports(other)
+    else
+        useHome(other)
+    end
+    useHome(other)
+end
+both({ type = 'home', label = 'h' })
+";
+    client.open_with(CLIENT, text);
+    let mismatch = |needle: &str, given: &str, param: &str| {
+        let message = format!("Cannot assign `{given}` to parameter `tab` of type `{param}`");
+        ("param-type-mismatch".to_string(), pos(text, needle, 0).0 as u64, message)
+    };
+    let last = mismatch("useHome(other)\nend", "Test.HomeTab|Test.ReportsTab", "Test.HomeTab");
+    assert_eq!(
+        findings(&mut client, CLIENT, &["param-type-mismatch"]),
+        std::slice::from_ref(&last),
+        "as in lua-language-server, the types that declare the literal are left, and the others where it differs"
+    );
+    let (line, character) = pos(text, "useReports(tab)\n\n", 11);
+    let hover = client.hover_text(CLIENT, line, character);
+    assert!(hover.contains("local tab: Test.ReportsTab"), "{hover}");
+    client.set_strict(true);
+    assert_eq!(
+        findings(&mut client, CLIENT, &["param-type-mismatch"]),
+        [mismatch("useReports(tab)\n\n", "Test.BaseTab|Test.ReportsTab", "Test.ReportsTab"), last],
+        "as in TypeScript, a `Test.BaseTab` whose `type` is 'reports' is left too"
+    );
+}
+
+#[test]
+fn set_fields_rule_out_the_types_that_cannot_hold_them() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class (strict) Test.Lb
+---@field physical number
+---@field hair? number
+
+---@class (exact) Test.Other
+---@field hair? number
+
+---@class Test.Loose
+---@field hair? number
+
+---@class Test.Ok
+---@field ok true
+---@field value number
+
+---@class Test.Err
+---@field ok false
+---@field message string
+
+---@class Test.Holder
+---@field value Test.Lb|Test.Other
+
+---@param value Test.Lb
+local function takesLb(value) print(value) end
+
+---@param value Test.Ok
+local function takesOk(value) print(value) end
+
+---@param value Test.Lb|Test.Other
+local function truthy(value)
+    if value.physical then
+        takesLb(value)
+    end
+end
+truthy({ physical = 1 })
+
+---@param value Test.Lb|Test.Other
+local function set(value)
+    if value.physical ~= nil then
+        takesLb(value)
+    end
+end
+set({ physical = 1 })
+
+---@param value Test.Lb|Test.Other
+local function early(value)
+    if not value.physical then
+        return
+    end
+    takesLb(value)
+end
+early({ physical = 1 })
+
+---@param value Test.Lb|Test.Other?
+local function optional(value)
+    if value?.physical then
+        takesLb(value)
+    end
+end
+optional(nil)
+
+---@param holder Test.Holder
+local function nested(holder)
+    if holder.value.physical then
+        takesLb(holder.value)
+    end
+end
+nested({ value = { physical = 1 } })
+
+---@param value Test.Lb|Test.Other
+local function either(value)
+    if value.physical or value.hair then
+        takesLb(value) -- either may hold `hair`
+    end
+end
+either({ physical = 1 })
+
+---@param value Test.Lb|Test.Loose
+local function loose(value)
+    if value.physical then
+        takesLb(value) -- a loose class may hold more than its fields
+    end
+end
+loose({ physical = 1 })
+
+---@param result Test.Ok|Test.Err
+local function discriminated(result)
+    if result.ok then
+        takesOk(result)
+    end
+    if result.ok ~= nil then
+        takesOk(result) -- `false` is not `nil`
+    end
+end
+discriminated({ ok = true, value = 1 })
+";
+    client.open_with(CLIENT, text);
+    let mismatch = |needle: &str, given: &str, param: &str| {
+        let message = format!("Cannot assign `{given}` to parameter `value` of type `{param}`");
+        ("param-type-mismatch".to_string(), pos(text, needle, 0).0 as u64, message)
+    };
+    assert_eq!(
+        findings(&mut client, CLIENT, &["param-type-mismatch"]),
+        [
+            mismatch("takesLb(value) -- either", "Test.Lb|Test.Other", "Test.Lb"),
+            mismatch("takesLb(value) -- a loose", "Test.Lb|Test.Loose", "Test.Lb"),
+            mismatch("takesOk(result) -- `false`", "Test.Ok|Test.Err", "Test.Ok"),
+        ],
+        "a type stays when a table of it may hold the field"
+    );
+}
+
+#[test]
+fn false_fields_rule_out_the_types_that_declare_them_never_false() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Test.Cell
+---@field key string
+
+---@class Test.Point
+---@field x number
+
+---@class Test.Inventory
+---@field content table<string, Test.Cell>
+---@field label? string
+
+---@param point vector2|Test.Point
+local function usePoint(point) print(point) end
+
+---@param value Test.Cell|vector2|Test.Point
+local function short(value)
+    if not value.key then
+        usePoint(value)
+    end
+    if type(value) == 'table' and value.key then
+        print(value)
+    else
+        usePoint(value) -- not a cell
+    end
+    return type(value) == 'table' and value.key and value or usePoint(value)
+end
+short(vector2(0.0, 0.0))
+
+---@param handler number|Test.Cell
+local function keyOf(handler)
+    return handler.key or handler.name
+end
+keyOf(1)
+
+local Callable = {}
+setmetatable(Callable, { __call = function() return 1 end })
+---@cast Callable +fun(): integer
+
+local function call()
+    if Callable.Lock then
+        return
+    end
+    local called = Callable()
+    return called
+end
+call()
+
+---@param inventory Test.Inventory?
+local function contents(inventory)
+    if not inventory?.content then
+        print(inventory) -- no content
+    end
+    if not inventory?.label then
+        print(inventory) -- no label
+    end
+    for _, cell in pairs(inventory?.content or inventory or {}) do
+        local key = cell.key ---@type string
+        print(key)
+    end
+    if not inventory then
+        return
+    end
+    if not inventory.content then
+        print(inventory) -- never without content
+    end
+end
+contents(nil)
+";
+    client.open_with(CLIENT, text);
+    let codes = ["assign-type-mismatch", "param-type-mismatch", "undefined-field"];
+    let found = findings(&mut client, CLIENT, &codes);
+    assert!(found.is_empty(), "a `Test.Cell` always has its `key`, and a `Test.Inventory` its `content`: {found:?}");
+    for (needle, expected) in [
+        // A `Test.Point` is a table without a `key` too.
+        ("value) -- not a cell", "value: vector2|Test.Point\n"),
+        // Reading a field from a number raises, so no type is left, and the guard tells nothing.
+        ("handler.name", "handler: number|Test.Cell"),
+        // The `fun` of a table that its metatable makes callable stays.
+        ("called = ", "called: integer"),
+        ("inventory) -- no content", "inventory: nil\n"),
+        // An optional field may be `nil` in a `Test.Inventory` too.
+        ("inventory) -- no label", "inventory: Test.Inventory? {"),
+        // A guard that no type passes leaves what the guards before it left.
+        ("inventory) -- never without content", "inventory: Test.Inventory {"),
+    ] {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+}
+
+#[test]
+fn literal_fields_that_differ_rule_out_the_types_they_exhaust() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Test.Cloth
+---@field kind 'component'|'prop'
+
+---@class Test.Tattoo
+---@field kind 'tattoo'
+
+---@class Test.Eye
+---@field kind 'eye'
+
+---@param image Test.Eye
+local function useEye(image) print(image) end
+
+---@param image Test.Tattoo|Test.Eye
+local function useMarks(image) print(image) end
+
+---@param image Test.Cloth|Test.Tattoo|Test.Eye
+local function apply(image)
+    if image.kind == 'component' then
+        return
+    elseif image.kind == 'prop' then
+        return
+    elseif image.kind == 'tattoo' then
+        return
+    else
+        useEye(image)
+    end
+end
+
+---@param image Test.Cloth|Test.Tattoo|Test.Eye
+local function marks(image)
+    if image.kind == 'eye' or image.kind == 'tattoo' then
+        useMarks(image)
+    end
+end
+apply({ kind = 'eye' })
+marks({ kind = 'eye' })
+";
+    client.open_with(CLIENT, text);
+    assert_eq!(findings(&mut client, CLIENT, &["param-type-mismatch"]), [], "as TypeScript narrows");
+    client.set_strict(true);
+    assert_eq!(findings(&mut client, CLIENT, &["param-type-mismatch"]), []);
+}
+
+#[test]
+fn values_stored_through_unions_of_classes_fit_their_fields() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Test.GradeA
+---@field name string
+---@field pay number
+
+---@class Test.GradeB
+---@field name string|number
+
+---@param grade Test.GradeA|Test.GradeB
+---@param mixed string|number|boolean
+---@param amount number
+local function set(grade, mixed, amount)
+    grade.name = mixed
+    grade.name = amount
+    grade.pay = 'x'
+end
+set({ name = 'a', pay = 1 }, 1, 1)
+";
+    client.open_with(CLIENT, text);
+    let lines = |client: &mut Client| -> Vec<u64> {
+        findings(client, CLIENT, &["assign-type-mismatch"]).into_iter().map(|(_, line, _)| line).collect()
+    };
+    let line = |needle: &str| pos(text, needle, 0).0 as u64;
+    assert_eq!(
+        lines(&mut client),
+        [line("grade.name = mixed"), line("grade.pay")],
+        "as in lua-language-server, a value fits when the field of one of the classes takes it"
+    );
+    client.set_strict(true);
+    assert_eq!(
+        lines(&mut client),
+        [line("grade.name = mixed"), line("grade.name = amount"), line("grade.pay")],
+        "as TypeScript writes to a union, the field of each class has to take it"
+    );
+}
+
+#[test]
+fn fields_a_class_declares_hide_those_of_its_parents() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@alias Test.Kind 'a'|'b'
+
+---@class Test.Parent
+---@field kind Test.Kind
+
+---@class Test.Child : Test.Parent
+---@field kind 'a'
+
+---@param child Test.Child
+local function read(child)
+    local kind = child.kind
+    return kind
+end
+read({ kind = 'a' })
+";
+    client.open_with(CLIENT, text);
+    let (line, character) = pos(text, "local kind", 6);
+    let hover = client.hover_text(CLIENT, line, character);
+    assert!(hover.contains("local kind: \"a\""), "{hover}");
 }
 
 #[test]
@@ -5166,6 +6309,113 @@ local holder = {}
 }
 
 #[test]
+fn partial_classes_take_their_parents_and_only_strict_tells_them_from_a_parent() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Test.Item
+---@class Test.Tool : Test.Item
+
+---@class Test.Full
+---@field a number
+---@field item Test.Item
+---@field next? Test.Full
+
+---@class Test.Child : Test.Full
+---@field c string
+
+---@class (partial) Test.Part : Test.Full
+---@field next? Test.Part
+
+---@class (partial) Test.Deep : Test.Part
+
+---@class (partial) Test.Own : Test.Full
+---@field c string
+
+---@class (partial) Test.Tools : Test.Full
+---@field item? Test.Tool
+
+---@class (partial) Test.Set : Test.Full
+---@field a number
+---@field item Test.Item
+
+---@class (partial) Test.Lone
+---@field a? number
+
+---@class Test.Pair
+---@field first Test.Full
+---@field second Test.Full
+
+---@class (partial) Test.PartPair : Test.Pair
+---@field first? Test.Own|Test.Part
+---@field second? Test.Own
+
+---@class Test.Unrelated
+---@field a number
+
+---@param value Test.Full
+local function needFull(value) return value end
+---@param value Test.Part
+local function needPart(value) return value end
+---@param value Test.Deep
+local function needDeep(value) return value end
+---@param value Test.Own
+local function needOwn(value) return value end
+---@param value Test.Tools
+local function needTools(value) return value end
+---@param value Test.Lone
+local function needLone(value) return value end
+---@param value Test.PartPair
+local function needPartPair(value) return value end
+
+---@type Test.Pair
+local pair
+---@type Test.Full
+local full
+---@type Test.Child
+local child
+---@type Test.Part
+local part
+---@type Test.Set
+local set
+---@type Test.Unrelated
+local unrelated
+
+needPart(full) -- a parent
+needPart(child) -- a subclass of the parent
+needDeep(full) -- through a partial parent
+needOwn(child) -- with the field the partial class requires
+needOwn(full) -- without it
+needTools(full) -- with a field the partial class narrows
+needLone(full) -- no parent to be
+needPart(unrelated) -- not related
+needPartPair(pair) -- `first` fits `Test.Part`, but `second` lacks the field of `Test.Own`
+needFull(child) -- a subclass
+needFull(set) -- with every required field of its own
+needFull(part) -- without them
+";
+    client.open_with(CLIENT, text);
+    let mismatch = |needle: &str, given: &str, param: &str| {
+        let message = format!("Cannot assign `{given}` to parameter `value` of type `{param}`");
+        ("param-type-mismatch".to_string(), pos(text, needle, 0).0 as u64, message)
+    };
+    let relaxed = [
+        mismatch("needOwn(full)", "Test.Full", "Test.Own"),
+        mismatch("needTools(full)", "Test.Full", "Test.Tools"),
+        mismatch("needLone(full)", "Test.Full", "Test.Lone"),
+        mismatch("needPart(unrelated)", "Test.Unrelated", "Test.Part"),
+        mismatch("needPartPair(pair)", "Test.Pair", "Test.PartPair"),
+    ];
+    let codes = ["param-type-mismatch"];
+    assert_eq!(findings(&mut client, CLIENT, &codes), relaxed, "as `Partial<Parent>` takes a parent in TypeScript");
+    client.set_strict(true);
+    assert_eq!(
+        added(&relaxed, &findings(&mut client, CLIENT, &codes)),
+        [mismatch("needFull(part)", "Test.Part", "Test.Full")],
+        "with `strict`, as a `Partial<Parent>` is no `Parent` in TypeScript"
+    );
+}
+
+#[test]
 fn a_type_below_the_class_types_the_table_as_a_value_of_it() {
     let mut client = Client::start(fixture_root());
     // LuaLS binds a `---@type` that follows the `---@class` to the statement, and the class to
@@ -5446,6 +6696,20 @@ local vendorStrict = { id = 'a', extra = 1 }
 local api = { name = 'a', version = 2, extend = function() end, extra = 1 }
 api.more = 1
 print(own, ownLoose, vendor, vendorStrict, api)
+
+---@class OwnOther
+---@field hair? string
+
+---@param value Own
+local function takesOwn(value) print(value) end
+
+---@param value Own|OwnOther
+local function guarded(value)
+    if value.id then
+        takesOwn(value)
+    end
+end
+guarded({ id = 'a' })
 ";
     write("main.lua", text);
     let mut client = Client::start(fixture.0.clone());
@@ -5560,6 +6824,82 @@ print(tag, build)
         json!({ "settings": { "qbxLua": { "diagnostics": { "rules": { "inject-field": "off" } } } } }),
     );
     assert_eq!(findings(&mut client, CLIENT, &["inject-field"]), [], "the rule can be turned off");
+}
+
+#[test]
+fn a_type_written_after_a_statement_is_its_own() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@alias Test.Mail { to: string }
+
+---@param data Test.Mail
+local function send(data)
+    local trailing = data ---@type table
+    trailing.id = 1
+    local plain = data
+    plain.id = 2
+    local same = data; local other = data ---@type table
+    same.id = 3
+    other.id = 4
+    Shared = data ---@type table
+    Shared.id = 5
+end
+
+send({ to = 'a' })
+";
+    client.open_with(CLIENT, text);
+    let lines: Vec<u64> =
+        findings(&mut client, CLIENT, &["inject-field"]).into_iter().map(|(_, line, _)| line).collect();
+    assert_eq!(
+        lines,
+        [pos(text, "plain.id", 0).0 as u64, pos(text, "same.id", 0).0 as u64],
+        "as in lua-language-server, a `---@type` after the last statement of a line types it"
+    );
+    assert!(client.hover_text(CLIENT, 4, 12).contains("table"), "{}", client.hover_text(CLIENT, 4, 12));
+}
+
+#[test]
+fn fields_of_unions_hold_what_each_type_declares() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Test.FieldA
+---@field id string
+
+---@class Test.FieldB
+---@field id string
+---@field catalog? boolean
+
+---@class Test.TabBase
+---@field label string
+
+---@class Test.TabA : Test.TabBase
+---@field fields Test.FieldA[]
+
+---@class Test.TabB : Test.TabBase
+---@field fields Test.FieldB[]
+
+---@alias Test.AnyTab Test.TabBase | Test.TabA | Test.TabB
+
+---@param tab Test.AnyTab
+---@param pair Test.TabA|Test.TabB
+local function getField(tab, pair)
+    local both = pair.fields
+    for i = 1, #tab.fields do
+        local field = tab.fields[i]
+        if field.catalog then
+            return field, both
+        end
+    end
+end
+
+getField({ label = 'l', fields = {} }, { label = 'l', fields = {} })
+";
+    client.open_with(CLIENT, text);
+    let (line, character) = pos(text, "both = pair", 0);
+    let hover = client.hover_text(CLIENT, line, character);
+    assert!(hover.contains("Test.FieldA[]|Test.FieldB[]"), "{hover}");
+    client.set_strict(true);
+    assert_eq!(findings(&mut client, CLIENT, &["undefined-field"]), [], "as in lua-language-server");
 }
 
 #[test]
@@ -9221,6 +10561,61 @@ fn qbxlint_toml_sets_strict_per_folder_over_the_editor() {
 }
 
 #[test]
+fn nested_qbxlint_toml_files_combine_with_those_of_the_folders_above() {
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let (Ok(root), Ok(temp)) = (self.0.canonicalize(), std::env::temp_dir().canonicalize()) {
+                if root.parent() == Some(temp.as_path()) {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+            }
+        }
+    }
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "qbx-nested-config-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+    )));
+    let write = |relative: &str, text: &str| {
+        let path = fixture.0.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("qbxlint.toml", "globals = ['ServerGlobal']\n");
+    write("resource_a/qbxlint.toml", "globals = ['OnlyA']\n");
+    write("resource_b/qbxlint.toml", "globals = ['OnlyB']\n[format]\nquote_style = 'double'\n");
+    let text = "print(ServerGlobal, OnlyA, OnlyB)\n";
+    for resource in ["resource_a", "resource_b"] {
+        write(
+            &format!("{resource}/fxmanifest.lua"),
+            "fx_version 'cerulean'\ngame 'gta5'\nclient_script 'client.lua'\n",
+        );
+        write(&format!("{resource}/client.lua"), text);
+    }
+    let mut client = Client::start(fixture.0.clone());
+    let undefined = |client: &mut Client, file: &str| -> Vec<String> {
+        let found = findings(client, file, &["undefined-global"]);
+        found.into_iter().map(|(_, _, message)| message.split('\'').nth(1).unwrap().to_string()).collect()
+    };
+    assert_eq!(undefined(&mut client, "resource_a/client.lua"), ["OnlyB"]);
+    assert_eq!(undefined(&mut client, "resource_b/client.lua"), ["OnlyA"]);
+    client.open_with("resource_a/client.lua", text);
+    client.open_with("resource_b/client.lua", text);
+    assert_eq!(undefined(&mut client, "resource_a/client.lua"), ["OnlyB"], "the same once it is open");
+    assert_eq!(client.request("qbx/quote", json!({ "uri": client.uri("resource_a/client.lua") })), "'");
+    assert_eq!(client.request("qbx/quote", json!({ "uri": client.uri("resource_b/client.lua") })), "\"");
+
+    write("resource_a/qbxlint.toml", "globals = ['OnlyA', 'OnlyB']\n");
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": client.uri("resource_a/qbxlint.toml"), "type": 2 }] }),
+    );
+    assert!(undefined(&mut client, "resource_a/client.lua").is_empty(), "a changed nested file applies");
+    assert_eq!(undefined(&mut client, "resource_b/client.lua"), ["OnlyA"]);
+}
+
+#[test]
 fn casts_of_locals_assigned_again_compare_the_values_that_reach_them() {
     let mut client = Client::start(fixture_root());
     let text = "\
@@ -9417,6 +10812,226 @@ print(describe, amount)
             "Cannot assign `number?` to field `size` of type `number`"
         )],
         "with `strict`, as TypeScript reads it, the `nil` of a field read counts too"
+    );
+}
+
+#[test]
+fn vectors_spread_over_native_parameters_where_the_runtime_passes_them_so() {
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let (Ok(root), Ok(temp)) = (self.0.canonicalize(), std::env::temp_dir().canonicalize()) {
+                if root.parent() == Some(temp.as_path()) {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+            }
+        }
+    }
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "qbx-native-vectors-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+    )));
+    let plain = "\
+local ped = PlayerPedId()
+local coords = GetEntityCoords(ped, false)
+local spot = vector4(1.0, 2.0, 3.0, 90.0)
+SetEntityCoords(ped, coords, false, false, false, true)
+SetEntityCoords(ped, spot, false, false, true)
+local found, groundZ = GetGroundZFor_3dCoord(coords, false)
+local bin = GetClosestObjectOfType(coords, 2.0, 'prop_bin_01a', false, false, false)
+local hashed = GetClosestObjectOfType(coords, 2.0, `prop_bin_01a`, false, false, false)
+SetEntityHeading(ped, coords)
+print(found, groundZ, bin, hashed, GetDistanceBetweenCoords(coords, coords, true), AddBlipForCoord(spot))
+print(GetClosestVehicle(coords, 5.0))
+";
+    let fxv2 = "\
+local ped = PlayerPedId()
+local coords = GetEntityCoords(ped, false)
+SetEntityCoords(ped, coords, false, false, false, true)
+SetEntityCoords(ped, coords.x, coords.y, coords.z, false, false, false, true)
+print(GetClosestVehicle(coords, 5.0, 0, 70))
+print(GetClosestObjectOfType(coords, 2.0, 'prop_bin_01a', false, false, false))
+local spots = { vector3(1.0, 2.0, 3.0) }
+for _, spot in pairs(spots) do
+    SetEntityCoords(ped, spot, false, false, false, true)
+end
+SetEntityCoords(ped, table.unpack(coords))
+";
+    let strict = "\
+local ped = PlayerPedId()
+local coords = GetEntityCoords(ped, false)
+SetEntityCoords(ped, coords, false, false, false, true)
+SetEntityCoords(ped, coords.x, coords.y, coords.z, false, false, false, true)
+print(GetDistanceBetweenCoords(coords, coords, true))
+local spots = { vector3(1.0, 2.0, 3.0) }
+for _, spot in pairs(spots) do
+    SetEntityCoords(ped, spot, false, false, false, true)
+end
+local function place(target)
+    SetEntityCoords(ped, target, false, false, false, true)
+end
+print(AddBlipForCoord(table.unpack(coords)))
+";
+    let resources = [("plain", "", plain), ("fxv2", "use_experimental_fxv2_oal 'yes'\n", fxv2), ("strict", "", strict)];
+    for (name, entry, text) in resources {
+        let dir = fixture.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!("fx_version 'cerulean'\ngame 'gta5'\n{entry}client_script 'main.lua'\n");
+        std::fs::write(dir.join("fxmanifest.lua"), manifest).unwrap();
+        std::fs::write(dir.join("main.lua"), text).unwrap();
+    }
+    std::fs::write(fixture.0.join("strict/qbxlint.toml"), "strict = true\n").unwrap();
+    let mut client = Client::start(fixture.0.clone());
+    client.open_with("plain/main.lua", plain);
+    client.open_with("fxv2/main.lua", fxv2);
+    client.open_with("strict/main.lua", strict);
+    let finding = |text: &str, code: &str, needle: &str, message: &str| {
+        (code.to_string(), pos(text, needle, 0).0 as u64, message.to_string())
+    };
+    let spread = |native: &str, receiver: &str, gets: &str| {
+        format!(
+            "`coords` is spread after the Lua wrapper of `{native}` binds the arguments, so {receiver} gets {gets}: \
+             pass its parts"
+        )
+    };
+    assert_eq!(
+        findings(&mut client, "plain/main.lua", &["param-type-mismatch"]),
+        [
+            finding(
+                plain,
+                "param-type-mismatch",
+                "SetEntityCoords(ped, spot",
+                "Cannot spread `vector4` over parameters `xPos`, `yPos`, `zPos` and `alive`: parameter `alive` of type \
+                 `boolean` takes no `number`"
+            ),
+            finding(
+                plain,
+                "param-type-mismatch",
+                "GetGroundZ",
+                &spread("GetGroundZFor_3dCoord", "the pointer `groundZ`", "`false`")
+            ),
+            finding(
+                plain,
+                "param-type-mismatch",
+                "GetClosestObjectOfType(coords, 2.0, 'prop",
+                &spread("GetClosestObjectOfType", "parameter `modelHash`", "`'prop_bin_01a'` unhashed")
+            ),
+            finding(
+                plain,
+                "param-type-mismatch",
+                "SetEntityHeading",
+                "Cannot spread `vector3` from parameter `heading`: 1 parameter is left for its 3 parts"
+            ),
+        ]
+    );
+    let vectors = "the fxv2 natives that `use_experimental_fxv2_oal` turns on do not spread vectors";
+    assert_eq!(
+        findings(&mut client, "fxv2/main.lua", &["param-type-mismatch"]),
+        [
+            finding(
+                fxv2,
+                "param-type-mismatch",
+                "SetEntityCoords(ped, coords,",
+                &format!("Cannot assign `vector3` to parameter `xPos` of type `number`: {vectors}")
+            ),
+            finding(
+                fxv2,
+                "param-type-mismatch",
+                "GetClosestVehicle(coords",
+                &format!("Cannot assign `vector3` to parameter `x` of type `number`: {vectors}")
+            ),
+            // The model name, which reaches `z`, is not reported too.
+            finding(
+                fxv2,
+                "param-type-mismatch",
+                "GetClosestObjectOfType(coords",
+                &format!("Cannot assign `vector3` to parameter `x` of type `number`: {vectors}")
+            ),
+            finding(
+                fxv2,
+                "param-type-mismatch",
+                "SetEntityCoords(ped, spot",
+                &format!("Cannot assign `vector3` to parameter `xPos` of type `number`: {vectors}")
+            ),
+        ]
+    );
+    // With `strict`, as the fxv2 natives take them, though the runtime spreads them here.
+    let unspread = "with `strict`, a vector is not spread, as the fxv2 natives do not spread it: pass its parts";
+    assert_eq!(
+        findings(&mut client, "strict/main.lua", &["param-type-mismatch"]),
+        [
+            finding(
+                strict,
+                "param-type-mismatch",
+                "SetEntityCoords(ped, coords,",
+                &format!("Cannot assign `vector3` to parameter `xPos` of type `number`: {unspread}")
+            ),
+            finding(
+                strict,
+                "param-type-mismatch",
+                "GetDistanceBetweenCoords(coords",
+                &format!("Cannot assign `vector3` to parameter `x1` of type `number`: {unspread}")
+            ),
+            // A vector that nothing declares, as what it holds.
+            finding(
+                strict,
+                "param-type-mismatch",
+                "SetEntityCoords(ped, spot",
+                &format!("Cannot assign `vector3` to parameter `xPos` of type `number`: {unspread}")
+            ),
+            // Not the booleans after `target`, of no known type, which may be a vector.
+        ]
+    );
+
+    // The arguments of natives are counted with the parts of the vectors spread.
+    assert_eq!(
+        findings(&mut client, "plain/main.lua", &["missing-parameter"]),
+        [finding(
+            plain,
+            "missing-parameter",
+            "GetClosestVehicle(coords",
+            "'GetClosestVehicle' is called with 2 arguments, which fill 4 parameters, but needs 6; 'modelHash' (Hash) \
+             will be nil"
+        )]
+    );
+    assert_eq!(
+        findings(&mut client, "fxv2/main.lua", &["missing-parameter"]),
+        [finding(
+            fxv2,
+            "missing-parameter",
+            "GetClosestVehicle(coords",
+            "'GetClosestVehicle' is called with 4 arguments, but needs 6; 'modelHash' (Hash) will be nil"
+        )]
+    );
+    assert_eq!(
+        findings(&mut client, "strict/main.lua", &["missing-parameter"]),
+        [
+            finding(
+                strict,
+                "missing-parameter",
+                "SetEntityCoords(ped, coords,",
+                "'SetEntityCoords' is called with 6 arguments, but needs 8; 'ragdollFlag' (boolean) will be nil"
+            ),
+            finding(
+                strict,
+                "missing-parameter",
+                "GetDistanceBetweenCoords(coords",
+                "'GetDistanceBetweenCoords' is called with 3 arguments, but needs 7; 'x2' (number) will be nil"
+            ),
+            finding(
+                strict,
+                "missing-parameter",
+                "SetEntityCoords(ped, spot",
+                "'SetEntityCoords' is called with 6 arguments, but needs 8; 'ragdollFlag' (boolean) will be nil"
+            ),
+            finding(
+                strict,
+                "missing-parameter",
+                "SetEntityCoords(ped, target",
+                "'SetEntityCoords' is called with 6 arguments, but needs 8; 'ragdollFlag' (boolean) will be nil"
+            ),
+        ]
     );
 }
 
@@ -9727,6 +11342,109 @@ assert(load('return 1'))()
 }
 
 #[test]
+fn generics_in_a_union_take_what_the_other_types_leave_of_the_argument() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Test.Base
+---@class Test.Sub : Test.Base
+---@alias Test.Text string
+
+---@generic T
+---@param value T|string
+---@return T?
+local function decode(value) end
+
+---@generic T
+---@param value T|Test.Text
+---@return T?
+local function decodeAlias(value) end
+
+---@generic T
+---@param value T|number
+---@return T?
+local function amount(value) end
+
+---@generic T
+---@param value T|Test.Base
+---@return T?
+local function classed(value) end
+
+---@generic T
+---@param value T|T[]
+---@return T
+local function many(value) end
+
+---@generic T
+---@param value T[]|T
+---@return T
+local function flipped(value) end
+
+---@generic T
+---@param value T|fun(): T
+---@return T
+local function lazy(value) end
+
+---@type string
+local plain = ''
+---@type string|number
+local mixed = ''
+---@type string|Test.Sub
+local mixedClass = ''
+---@type Test.Sub
+local sub = {}
+
+---@type table<string, string>?
+local fromLiteral = decode('{}')
+---@type table<string, string>?
+local fromString = decode(plain)
+local number = decode(mixed)
+local class = decode(mixedClass)
+local shape = decode({ x = 1 })
+local alias = decodeAlias(mixed)
+local subclass = classed(sub)
+local items = many({ 1, 2 })
+local item = many('a')
+local flippedItems = flipped({ 1, 2 })
+local flippedItem = flipped('a')
+local computed = lazy(function() return 1 end)
+local constant = lazy('a')
+print(fromLiteral, fromString, number, class, shape, alias, subclass, items, item)
+print(flippedItems, flippedItem, computed, constant, amount)
+";
+    client.open_with(CLIENT, text);
+    let codes = ["assign-type-mismatch", "param-type-mismatch"];
+    assert_eq!(
+        findings(&mut client, CLIENT, &codes),
+        [],
+        "a `string` that `T|string` takes whole leaves `T` unbound, as in lua-language-server"
+    );
+    client.set_strict(true);
+    assert_eq!(
+        findings(&mut client, CLIENT, &codes),
+        [],
+        "`strict` leaves `T` unbound too, as a decoded table is no string"
+    );
+    let expected = [
+        ("number", "number?"),
+        ("class", "Test.Sub?"),
+        ("shape", "{\n    x: integer,\n}?"),
+        ("alias", "number?"),
+        ("subclass", "Test.Sub?"),
+        ("items", "integer"),
+        ("item", "string"),
+        ("flippedItems", "integer"),
+        ("flippedItem", "string"),
+        ("computed", "integer"),
+        ("constant", "string"),
+    ];
+    for (name, ty) in expected {
+        let (line, character) = pos(text, &format!("local {name} ="), 6);
+        let hover = client.hover_text(CLIENT, line, character);
+        assert!(hover.contains(&format!("local {name}: {ty}")), "{name}: {hover}");
+    }
+}
+
+#[test]
 fn returned_functions_have_the_types_their_function_declares() {
     let mut client = Client::start(fixture_root());
     let text = "\
@@ -9986,6 +11704,198 @@ print(anything, describe)
         let hover = client.hover_text(CLIENT, l, c);
         assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
     }
+}
+
+#[test]
+fn natives_documented_as_boolean_return_a_boolean_outside_comparisons() {
+    let mut client = Client::start(fixture_root());
+    let text = "\n---@param flag boolean
+local function toggle(flag) end
+local ped = PlayerPedId()
+local inside = IsPedInAnyVehicle(ped, false)
+toggle(inside)
+toggle(IsPedInAnyVehicle(ped, false))
+if inside == 1 or IsPedInAnyVehicle(ped, false) == true then return end
+";
+    client.open_with(CLIENT, text);
+    assert_eq!(findings(&mut client, CLIENT, &["param-type-mismatch", "impossible-comparison"]), []);
+}
+
+#[test]
+fn natives_documented_as_boolean_return_what_their_runtime_gives_with_strict() {
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let (Ok(root), Ok(temp)) = (self.0.canonicalize(), std::env::temp_dir().canonicalize()) {
+                if root.parent() == Some(temp.as_path()) {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+            }
+        }
+    }
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "qbx-native-booleans-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+    )));
+    let text = "\
+---@param flag boolean
+local function toggle(flag) end
+local inside = IsPedInAnyVehicle(PlayerPedId(), false)
+toggle(inside)
+if IsPedInAnyVehicle(PlayerPedId(), false) == true then return end
+if inside == 1 then return end
+-- The `BOOL` a pointer holds is an integer to the Lua wrappers.
+local _, hit = GetShapeTestResult(0)
+local _, other = GetShapeTestResult(0)
+if hit == 1 then return end
+if other == true then return end
+";
+    // The runtime only asks whether an `fxmanifest.lua` has the entry, whatever its value.
+    let resources = [
+        ("plain", "fxmanifest.lua", ""),
+        ("legacy", "__resource.lua", "use_experimental_fxv2_oal 'yes'\n"),
+        ("fxv2", "fxmanifest.lua", "use_experimental_fxv2_oal 'no'\n"),
+    ];
+    for (name, manifest, entry) in resources {
+        let dir = fixture.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest_text = format!("fx_version 'cerulean'\ngame 'gta5'\n{entry}client_script 'main.lua'\n");
+        std::fs::write(dir.join(manifest), manifest_text).unwrap();
+        std::fs::write(dir.join("main.lua"), text).unwrap();
+    }
+    let mut client = Client::start(fixture.0.clone());
+    let rules = ["param-type-mismatch", "impossible-comparison"];
+    let line = |needle: &str| pos(text, needle, 0).0 as u64;
+    let finding = |code: &str, needle: &str, message: &str| (code.to_string(), line(needle), message.to_string());
+    // The hover of the native and of the local, the signature help and the completion detail.
+    let shown = |client: &mut Client, file: &str| {
+        let (l, c) = pos(text, "IsPedInAnyVehicle", 0);
+        let native = client.hover_text(file, l, c);
+        let help = client.request("textDocument/signatureHelp", client.position_params(file, l, c + 18));
+        let completion = client.request("textDocument/completion", client.position_params(file, l, c + 10));
+        let items = completion["items"].as_array().unwrap();
+        let item = items.iter().find(|item| item["label"] == "IsPedInAnyVehicle").unwrap();
+        let (l, c) = pos(text, "inside =", 0);
+        let views = [
+            native,
+            client.hover_text(file, l, c),
+            help["signatures"][0]["label"].as_str().unwrap().to_string(),
+            item["detail"].as_str().unwrap().to_string(),
+        ];
+        views.map(|view| {
+            view.replace(
+                "```lua
+", "",
+            )
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+        })
+    };
+    // Without `strict`, a call may leave out the boolean, which the native reads as `false`.
+    let views = |result: &str, strict: bool| {
+        let optional = if strict { "" } else { "?" };
+        [
+            format!("function IsPedInAnyVehicle(ped: Ped, atGetIn{optional}: boolean): {result}"),
+            format!("local inside: {result}"),
+            format!("IsPedInAnyVehicle(ped: Ped, atGetIn{optional}: boolean): {result}"),
+            format!("function IsPedInAnyVehicle(ped: Ped, atGetIn{optional}: boolean): {result}"),
+        ]
+    };
+    for (name, _, _) in resources {
+        client.open_with(&format!("{name}/main.lua"), text);
+    }
+
+    for (name, _, _) in resources {
+        let file = format!("{name}/main.lua");
+        assert_eq!(findings(&mut client, &file, &rules), [], "{name}: a `boolean` without strict");
+        assert_eq!(shown(&mut client, &file), views("boolean", false), "{name}");
+    }
+
+    client.set_strict(true);
+    for name in ["plain", "legacy"] {
+        let file = format!("{name}/main.lua");
+        assert_eq!(
+            findings(&mut client, &file, &rules),
+            [
+                finding(
+                    "param-type-mismatch",
+                    "toggle(inside)",
+                    "Cannot assign `1|false` to parameter `flag` of type `boolean`"
+                ),
+                finding("impossible-comparison", "if IsPed", "Comparing `1|false` with `true` is always false"),
+                finding("impossible-comparison", "if other", "Comparing `0|1` with `true` is always false"),
+            ],
+            "{name}: the Lua wrapper gives `1` or `false`"
+        );
+        assert_eq!(shown(&mut client, &file), views("1|false", true), "{name}");
+    }
+    assert_eq!(
+        findings(&mut client, "fxv2/main.lua", &rules),
+        [
+            finding("impossible-comparison", "if inside == 1", "Comparing `boolean` with `1` is always false"),
+            finding("impossible-comparison", "if hit", "Comparing `boolean` with `1` is always false"),
+        ],
+        "the fxv2 natives give `true` or `false`"
+    );
+    assert_eq!(shown(&mut client, "fxv2/main.lua"), views("boolean", true));
+}
+
+#[test]
+fn messages_show_the_literal_types_that_declarations_give() {
+    let mut client = Client::start(fixture_root());
+    let text = "\n---@param flag boolean
+local function toggle(flag) end
+---@return 1|false
+local function wrapped() return false end
+---@type 'a'|'b'
+local letter = 'a'
+toggle(wrapped())
+local held = wrapped()
+toggle(held)
+toggle(letter)
+toggle(5)
+---@type boolean
+local stored = wrapped()
+---@return boolean
+local function give() return letter end
+local flag = false
+flag = wrapped()
+print(stored, give, flag)
+";
+    client.open_with(CLIENT, text);
+    let line = |needle: &str| pos(text, needle, 0).0 as u64;
+    let finding = |code: &str, needle: &str, message: &str| (code.to_string(), line(needle), message.to_string());
+    let param = |needle: &str, shown: &str| {
+        finding(
+            "param-type-mismatch",
+            needle,
+            &format!("Cannot assign `{shown}` to parameter `flag` of type `boolean`"),
+        )
+    };
+    assert_eq!(
+        findings(
+            &mut client,
+            CLIENT,
+            &["param-type-mismatch", "assign-type-mismatch", "return-type-mismatch", "cast-local-type"]
+        ),
+        [
+            param("toggle(wrapped())", "1|false"),
+            param("toggle(held)", "1|false"),
+            param("toggle(letter)", "\"a\"|\"b\""),
+            // As lua-language-server shows it, a literal written out is shown as its kind.
+            param("toggle(5)", "integer"),
+            finding("assign-type-mismatch", "local stored", "Cannot assign `1|false` to `stored` of type `boolean`"),
+            finding(
+                "return-type-mismatch",
+                "function give",
+                "Cannot return `\"a\"|\"b\"` as return value #1 of type `boolean`"
+            ),
+            finding("cast-local-type", "flag = wrapped", "Cannot assign `1|false` to `flag`, defined as `boolean`"),
+        ]
+    );
 }
 
 #[test]
@@ -10681,7 +12591,6 @@ M.gone()
 ---@deprecated
 local function hidden() end
 hidden()
-RegisterServerEvent('x')
 ---@diagnostic disable-next-line: deprecated
 OldThing()
 ";
@@ -10703,10 +12612,15 @@ OldThing()
 ---@deprecated",
                 "'M.gone' is deprecated"
             ),
-            finding("RegisterServerEvent", "'RegisterServerEvent' is deprecated"),
         ],
-        "a `---@field` does not keep a field from being deprecated, another definition does, locals are left \
-         alone, and the runtime's `RegisterServerEvent` is reported once, by the linter"
+        "a `---@field` does not keep a field from being deprecated, another definition does, and locals are \
+         left alone"
+    );
+    client.open_with(SERVER, "RegisterServerEvent('x')\n");
+    assert_eq!(
+        findings(&mut client, SERVER, &["deprecated"]),
+        [("deprecated".to_string(), 0, "'RegisterServerEvent' is deprecated".to_string())],
+        "the runtime's `RegisterServerEvent`, which only the server has, is reported once, by the linter"
     );
 }
 
@@ -11995,6 +13909,37 @@ local loose = free(1)
 }
 
 #[test]
+fn function_types_name_their_returned_values_as_lua_language_server_reads_them() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@type fun(): ok: boolean, err: string
+local check
+---@param job fun(): (count: integer)
+local function run(job)
+    local counted = job()
+    return counted
+end
+---@alias Probe.Entry { handler: (fun(): any), onActive?: fun(active: boolean), motion?: number }
+---@type Probe.Entry
+local entry = { handler = function() end }
+local ok, err = check()
+print(ok, err, run, entry)
+";
+    client.open_with(CLIENT, text);
+    assert!(findings(&mut client, CLIENT, &["undefined-doc-name"]).is_empty());
+    for (needle, expected) in
+        [("ok, err", "local ok: boolean"), ("err = check", "local err: string"), ("counted", "local counted: integer")]
+    {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+    let (l, c) = pos(text, "entry =", 0);
+    let hover = client.hover_text(CLIENT, l, c);
+    assert!(hover.contains("onActive") && hover.contains("motion"), "{hover}");
+}
+
+#[test]
 fn async_function_types_are_function_types() {
     let mut client = Client::start(fixture_root());
     let text = "\
@@ -13010,7 +14955,7 @@ print(addon, key, name)
         ("handler = Add", "handler: EventHandler {"),
         ("key, name", "key: integer\n"),
         ("name = handler", "name: string\n"),
-        ("size, transform, state, option", "size: vector {"),
+        ("size, transform, state, option", "size: vector\n"),
         ("transform, state, option", "transform: matrix<vector3>\n"),
         ("red, swizzle", "red: number\n"),
         ("swizzle, count", "swizzle: vector3 {"),
@@ -13952,6 +15897,32 @@ fn count_down_loops_get_a_negative_step_as_a_quick_fix() {
 }
 
 #[test]
+fn reserved_words_in_queries_of_sql_parameters_get_backticks_as_a_quick_fix() {
+    let mut client = Client::start(fixture_root());
+    let text = "---@param query sql\nlocal function fetch(query) return query end\nlocal db = {}\n---@param query sql\nfunction db:scalar(query) return query end\n---@param name string\nlocal function label(name) return name end\nprint(fetch('SELECT key FROM items'), db:scalar('SELECT `key`, desc FROM items'), label('SELECT key FROM items'))\n";
+    client.open_with(CLIENT, text);
+    let found = client.diagnostics_for(CLIENT);
+    assert_eq!(
+        found,
+        [("sql/unquoted-reserved-word".to_string(), 7), ("sql/unquoted-reserved-word".to_string(), 7)],
+        "only the arguments that `sql` parameters take are queries"
+    );
+    let uri = client.uri(CLIENT).to_string();
+    let diagnostics = client.diagnostics[&uri].clone();
+    let actions = client.request(
+        "textDocument/codeAction",
+        json!({ "textDocument": { "uri": uri }, "range": { "start": { "line": 7, "character": 20 }, "end": { "line": 7, "character": 20 } }, "context": { "diagnostics": diagnostics } }),
+    );
+    let fix =
+        actions.as_array().unwrap().iter().find(|a| a["title"] == "Quote 'key' with backticks").expect("quick fix");
+    let at = |character: u64| json!({ "start": { "line": 7, "character": character }, "end": { "line": 7, "character": character } });
+    assert_eq!(
+        fix["edit"]["changes"][&uri],
+        json!([{ "range": at(20), "newText": "`" }, { "range": at(23), "newText": "`" }])
+    );
+}
+
+#[test]
 fn trailing_whitespace_is_removed_by_a_quick_fix() {
     let mut client = Client::start(fixture_root());
     let text = "local total = 0  \nprint(total)\n";
@@ -14071,6 +16042,32 @@ end)";
 }
 
 #[test]
+fn handlers_of_scope_and_net_game_events_take_what_fivem_passes() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+RegisterNetEvent('onPlayerDropped', function(serverId, name, slotId)
+    print(serverId + 1, name, slotId)
+end)
+AddEventHandler('CEventShockingCarCrash', function(entities, eventEntity, data)
+    print(entities[1], eventEntity, data[1])
+end)
+";
+    client.open_with(CLIENT, text);
+    for (needle, expected) in [
+        ("serverId + 1", "serverId: integer"),
+        ("name, slotId)\n", "name: string"),
+        ("slotId)\nend", "slotId: integer"),
+        ("entities[1]", "entities: integer[]"),
+        ("eventEntity, data[1]", "eventEntity: integer"),
+        ("data[1]", "data: number[]"),
+    ] {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+}
+
+#[test]
 fn native_callbacks_take_the_parameters_their_documentation_gives() {
     let mut client = Client::start(fixture_root());
     let text = "RegisterCommand('heal', function(source, args, rawCommand)\n    print(source, args[1], rawCommand)\nend, false)\nSetHttpHandler(function(request, response)\n    response.send(request.path)\nend)";
@@ -14100,6 +16097,7 @@ fn runtime_stubs_follow_the_cfxlua_runtime() {
         "local copy = table.clone(table.clear(t), {})",
         "local kind = table.type(copy)",
         "print(removed, yielded, decoded, unpacked, kind)",
+        "CreateThread(function() Wait() end)",
     ]
     .join("\n");
     client.open_with(CLIENT, &text);
@@ -14110,6 +16108,25 @@ fn runtime_stubs_follow_the_cfxlua_runtime() {
     let hover = client.hover_text(CLIENT, 8, 6);
     assert!(hover.contains("empty") && hover.contains("mixed"), "{hover}");
     assert_eq!(client.diagnostics_for(CLIENT), []);
+
+    // FiveM builds Lua with `LUA_SANDBOX`, which leaves out most of the debug library, and the
+    // scheduler gives some functions to one side only or none of the values declared before.
+    let text = [
+        "debug.sethook(print, 'c')",
+        "print(debug.traceback(), debug.getinfo(1))",
+        "local sent = SendNUIMessage({})",
+        "local value = Citizen.Await(promise.new(function(p) p:resolve(1) end))",
+        "RegisterServerEvent('legacy')",
+        "print(sent, value, Citizen.GetFunctionReference(print), string.isblob(''), utf8.len16('a'))",
+    ]
+    .join("\n");
+    client.change(CLIENT, 2, &text);
+    assert!(client.hover_text(CLIENT, 2, 6).contains("sent: nil"), "SendNUIMessage returns nothing");
+    assert_eq!(
+        client.diagnostics_for(CLIENT),
+        [("fivem/native-wrong-side".to_string(), 4), ("undefined-field".to_string(), 0)],
+        "debug.sethook does not exist, and RegisterServerEvent exists only on the server"
+    );
 }
 
 #[test]
@@ -15873,6 +17890,61 @@ fn enter_continues_and_clears_annotation_lines() {
 }
 
 #[test]
+fn glm_functions_return_what_the_runtime_returns() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@param n number
+local function takesNumber(n) print(n) end
+---@param b boolean
+local function takesBoolean(b) print(b) end
+takesNumber(glm.abs(-2))
+takesNumber(glm.clamp(5, 0, 1))
+takesNumber(glm.mix(0, 10, 0.5))
+takesNumber(glm.cross(vector2(1, 0), vector2(0, 1)))
+takesBoolean(glm.approx(1, 1.0, 0.1))
+takesBoolean(glm.isnan(1))
+local q = quat(1, 0, 0, 0)
+local m = glm.mat4(1)
+local clamped = glm.clamp(vector3(1, 2, 3), 0, 1)
+local crossed = glm.cross(q, q)
+local product = m * m
+local moved = m * vector3(1, 2, 3)
+local zone = q * glm.polygon.new({ vector3(0, 0, 0), vector3(1, 0, 0), vector3(1, 1, 0) })
+local corner = zone[1]
+local turned = q * vector4(1, 2, 3, 4)
+local root = glm.sqrt(4)
+local floored = glm.floor(1.5)
+local absolute = glm.abs(-2)
+print(clamped, crossed, product, moved, corner, zone:contains(vector3(0, 0, 0)), turned, root, floored, absolute)
+glm.uaddCarry(1, 2)
+";
+    client.open_with(CLIENT, text);
+    let hovers = [
+        ("clamped =", "local clamped: vector3"),
+        ("crossed =", "local crossed: quat"),
+        ("product =", "local product: matrix"),
+        ("moved =", "local moved: vector3"),
+        ("zone =", "local zone: glm.polygon"),
+        ("corner =", "local corner: vector3"),
+        ("turned =", "local turned: vector4"),
+        ("root =", "local root: number"),
+        ("floored =", "local floored: integer"),
+        ("absolute =", "local absolute: integer"),
+    ];
+    for (needle, expected) in hovers {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+    let (uadd, _) = pos(text, "glm.uaddCarry", 0);
+    assert_eq!(
+        client.diagnostics_for(CLIENT),
+        [("undefined-field".to_string(), uadd as u64)],
+        "the results take the kind of the arguments, and names the runtime lacks are not declared"
+    );
+}
+
+#[test]
 fn knows_glm_and_keeps_native_handle_names() {
     let mut client = Client::start(fixture_root());
     let text = client.open(CLIENT);
@@ -15926,6 +17998,79 @@ fn methods_that_the_declared_type_of_an_export_lacks_are_reported() {
         [("undefined-field".to_string(), line, message.clone()), ("undefined-field".to_string(), line + 5, message)],
         "a call through the exports proxy is checked as one through a local of the declared type; an index \
          of the type takes any name"
+    );
+}
+
+#[test]
+fn strict_classes_declared_for_exports_check_what_is_used_through_them() {
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let (Ok(root), Ok(temp)) = (self.0.canonicalize(), std::env::temp_dir().canonicalize()) {
+                if root.parent() == Some(temp.as_path()) {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+            }
+        }
+    }
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "qbx-strict-exports-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+    )));
+    let write = |relative: &str, text: &str| {
+        let path = fixture.0.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "qbxlint.toml",
+        "strict_classes = true\n\n[[overrides]]\nfiles = ['app/types/client.lua']\nside = 'client'\n",
+    );
+    write(
+        "app/fxmanifest.lua",
+        "fx_version 'cerulean'\ngame 'gta5'\nclient_script 'client.lua'\nserver_script 'server.lua'\n",
+    );
+    write(
+        "app/types/shared.lua",
+        "---@meta\n\n---@class StrictExports\n---@field Declared fun(self: StrictExports): number\n\
+         exports.strict_res = {}\n\nfunction exports.strict_res:ByStatement() end\n\n\
+         ---@type StrictExports\nexports.typed_res = {}\n\nfunction exports.typed_res:OnTypedOnly() end\n",
+    );
+    write("app/types/client.lua", "---@meta\n\nfunction exports.strict_res:ClientOnly() end\n");
+    write("strict_res/fxmanifest.lua", "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'\n");
+    write("strict_res/server.lua", "exports('Registered', function() end)\n");
+    write(
+        "app/server.lua",
+        "local aliased = exports.strict_res\n\
+         print(exports.strict_res:Declared(), exports.strict_res:ByStatement(), exports.strict_res:Registered())\n\
+         print(exports.strict_res.Missing, exports.strict_res:ClientOnly(), aliased.Missing)\n\
+         ---@param typed StrictExports\n\
+         local function read(typed) return typed:ByStatement(), typed:ClientOnly(), typed:OnTypedOnly() end\n\
+         print(read)\n",
+    );
+    write("app/client.lua", "print(exports.strict_res:ClientOnly(), exports.strict_res:Nope())\n");
+    let mut client = Client::start(fixture.0.clone());
+    let mut found = |file: &str| {
+        let mut found = findings(&mut client, file, &["undefined-field", "undeclared-field"]);
+        found.sort();
+        found.into_iter().map(|(code, line, message)| format!("{line} {code}: {message}")).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        found("app/server.lua"),
+        [
+            "2 undeclared-field: Field `ClientOnly` is not declared in strict class `StrictExports`",
+            "2 undeclared-field: Field `Missing` is not declared in strict class `StrictExports`",
+            "2 undeclared-field: Field `Missing` is not declared in strict class `StrictExports`",
+            "4 undeclared-field: Field `ClientOnly` is not declared in strict class `StrictExports`",
+            "4 undeclared-field: Field `OnTypedOnly` is not declared in strict class `StrictExports`",
+        ],
+        "methods that files describing the exports set count on their side, also for a value of the class \
+         above them, and so do registered exports; a `---@type` above exports gives its class none"
+    );
+    assert_eq!(
+        found("app/client.lua"),
+        ["0 undeclared-field: Field `Nope` is not declared in strict class `StrictExports`"]
     );
 }
 
@@ -16004,6 +18149,45 @@ fn declared_types_describe_the_exports_of_a_resource() {
     let (l, c) = pos(&server, "remote =", 0);
     let remote = client.hover_text("app/server.lua", l, c);
     assert!(!remote.contains("table[]"), "`ox_inventory/client.lua` declares for the client: {remote}");
+}
+
+#[test]
+fn a_class_above_exports_has_the_methods_set_on_them() {
+    let root = declared_exports_root();
+    let mut client = Client::start_with_library(root.join("workspace"), &root.join("types"));
+    let added = "---@param core qbx_core\n---@param inventory ox_inventory\nlocal function read(core, inventory)\n    \
+                 local typedCid = core:GetCid(1)\n    local typedSlots = inventory:Search('slots', 'lighter')\n    \
+                 print(typedCid, typedSlots)\nend\nprint(read)\n";
+    let undefined = |client: &mut Client, file: &str, from: u64| -> Vec<(u64, String)> {
+        let found = findings(client, file, &["undefined-field"]).into_iter();
+        found.filter(|(_, line, _)| *line >= from).map(|(_, line, message)| (line - from, message)).collect()
+    };
+
+    let server = client.open("app/server.lua");
+    let text = format!("{server}{added}");
+    client.change("app/server.lua", 2, &text);
+    let (l, c) = pos(&text, "typedCid =", 0);
+    let cid = client.hover_text("app/server.lua", l, c);
+    assert!(cid.contains("local typedCid: string"), "`qbx_core/server.lua` sets `GetCid` on the table: {cid}");
+    let line = server.lines().count() as u64;
+    assert_eq!(
+        undefined(&mut client, "app/server.lua", line),
+        [(4, "Field `Search` is not declared in `ox_inventory`".to_string())],
+        "`ox_inventory/client.lua` sets `Search` for the client"
+    );
+    client.change("app/server.lua", 3, &format!("{server}---@type qbx_core\nlocal typed\ntyped:"));
+    assert_eq!(client.completion_labels("app/server.lua", line as u32 + 2, 6), ["GetCid"]);
+
+    let own = client.open("app/client.lua");
+    let text = format!("{own}{added}");
+    client.change("app/client.lua", 2, &text);
+    let (l, c) = pos(&text, "typedSlots =", 0);
+    let slots = client.hover_text("app/client.lua", l, c);
+    assert!(slots.contains("local typedSlots: table[]"), "both `Search`es are signatures: {slots}");
+    assert_eq!(
+        undefined(&mut client, "app/client.lua", own.lines().count() as u64),
+        [(3, "Field `GetCid` is not declared in `qbx_core`".to_string())]
+    );
 }
 
 #[test]
@@ -17113,4 +19297,458 @@ fn definition_files_of_ox_lib_reach_resources_that_import_ox_core() {
     assert_eq!(messages, ["undefined global 'LibHelper'"], "no import of plain runs ox_lib");
     let hover = client.hover_text("plain/client.lua", l, c);
     assert!(!hover.contains("string"), "{hover}");
+}
+
+#[test]
+fn functions_passed_below_their_own_doc_comment_take_it() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+RegisterNetEvent('unindented',
+---@param amount integer
+function(amount) print(amount) end)
+
+AddEventHandler('indented',
+    ---@param label string
+    function(label) print(label) end)
+
+---@param count integer
+RegisterNetEvent('statement', function(count) print(count) end)
+
+---@param outer string
+AddEventHandler('closest',
+    ---@param inner boolean
+    function(inner) print(inner) end)
+";
+    client.open_with(CLIENT, text);
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "qbxLua": { "diagnostics": { "rules": { "no-unknown": "warning" } } } } }),
+    );
+    let unknown = findings(&mut client, CLIENT, &["no-unknown"]);
+    assert!(unknown.is_empty(), "{unknown:?}");
+    let hovers = [
+        ("amount) print", "(parameter) amount: integer"),
+        ("label) print", "(parameter) label: string"),
+        ("count) print", "(parameter) count: integer"),
+        ("inner) print", "(parameter) inner: boolean"),
+    ];
+    for (needle, expected) in hovers {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+}
+
+#[test]
+fn string_patterns_written_as_literals_type_their_captures() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+local first, second = ('12-34'):match('(%d+)-(%d+)')
+local position = ('abc'):match('()b')
+local whole = string.match('abc', '%a+')
+local from, to, letter, after = ('abc'):find('(b)()')
+local plainFrom, plainTo = ('a.b'):find('.', 1, true)
+for key, at in ('a=1'):gmatch('(%w+)=()') do print(key, at) end
+local escaped = ('a]b'):match('[]a](%]?)')
+local pattern = '(%d+)'
+local dynamic = ('12'):match(pattern)
+if first then print(second:upper()) end
+print(position, whole, from, to, letter, after, plainFrom, plainTo, escaped, dynamic)
+";
+    client.open_with(CLIENT, text);
+    let hovers = [
+        ("first,", "local first: string?"),
+        ("second =", "local second: string?"),
+        ("position =", "local position: integer?"),
+        ("whole =", "local whole: string?"),
+        ("from,", "local from: integer?"),
+        ("letter,", "local letter: string?"),
+        ("after =", "local after: integer?"),
+        ("plainTo =", "local plainTo: integer?"),
+        ("key,", "key: string"),
+        ("at in", "at: integer"),
+        ("escaped =", "local escaped: string?"),
+        ("dynamic =", "local dynamic: string?"),
+        ("second:upper", "second: string"),
+    ];
+    for (needle, expected) in hovers {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+}
+
+#[test]
+fn overloads_are_picked_by_the_class_of_the_arguments() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@param x number
+---@return number
+---@overload fun(x: vector2): vector2
+---@overload fun(x: vector3): vector3
+---@overload fun(x: vector4): vector4
+local function absolute(x) return x end
+
+---@class Probe.Plain
+---@field a number
+
+---@class Probe.Other
+---@field a number
+
+---@class Probe.Child : Probe.Other
+
+---@param x Probe.Plain
+---@return Probe.Plain
+---@overload fun(x: Probe.Other): Probe.Other
+local function pick(x) return x end
+
+---@type Probe.Other
+local other = { a = 1 }
+---@type Probe.Child
+local child = { a = 1 }
+local fromThree = absolute(vector3(1, 2, 3))
+local fromFour = absolute(vector4(1, 2, 3, 4))
+local fromNumber = absolute(2)
+local fromOther = pick(other)
+local fromChild = pick(child)
+print(fromThree, fromFour, fromNumber, fromOther, fromChild)
+";
+    client.open_with(CLIENT, text);
+    let hovers = [
+        ("fromThree =", "local fromThree: vector3"),
+        ("fromFour =", "local fromFour: vector4"),
+        ("fromNumber =", "local fromNumber: number"),
+        ("fromOther =", "local fromOther: Probe.Other"),
+        ("fromChild =", "local fromChild: Probe.Other"),
+    ];
+    for (needle, expected) in hovers {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+}
+
+#[test]
+fn overloads_are_picked_by_the_constraints_of_generics() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@generic T: vector2|vector3|vector4
+---@param x T
+---@param y T
+---@return T
+---@overload fun(x: number, y: number, epsilon?: number): boolean
+local function approx(x, y) return x end
+
+local fromNumbers = approx(1, 2)
+local fromVectors = approx(vector3(1, 2, 3), vector3(1, 2, 3))
+print(fromNumbers, fromVectors)
+";
+    client.open_with(CLIENT, text);
+    let hovers = [("fromNumbers =", "local fromNumbers: boolean"), ("fromVectors =", "local fromVectors: vector3")];
+    for (needle, expected) in hovers {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+}
+
+#[test]
+fn variables_of_a_for_in_loop_leave_out_the_nil_that_ends_it() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@return fun(): string?, integer?
+local function iterate() return function() end end
+---@param i integer
+local function takesInteger(i) print(i) end
+for line, count in iterate() do
+    print(line:upper())
+    takesInteger(count)
+end
+";
+    client.open_with(CLIENT, text);
+    for (needle, expected) in [("line, count", "line: string\n"), ("count in", "count: integer\n")] {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+    let codes = ["param-type-mismatch", "need-check-nil"];
+    assert_eq!(findings(&mut client, CLIENT, &codes), [], "as lua-language-server reads them");
+}
+
+#[test]
+fn library_functions_return_what_their_arguments_ask_for() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+local file = io.open('data.txt')
+if not file then return end
+local line = file:read()
+local number = file:read('n')
+local everything = file:read('a')
+for each in file:lines() do print(each:upper()) end
+for none in io.lines('data.txt') do print(none) end
+local kilobytes = collectgarbage('count')
+local finished = collectgarbage('step')
+local previous = collectgarbage('incremental')
+local zero = collectgarbage()
+local seed = math.randomseed(1)
+print(line, number, everything, kilobytes, finished, previous, zero, seed)
+";
+    client.open_with(SERVER, text);
+    for (needle, expected) in [
+        ("line =", "line: string?"),
+        ("number =", "number: number?"),
+        ("everything =", "everything: string\n"),
+        ("each in", "each: string\n"),
+        ("none in", "none: nil"),
+        ("kilobytes =", "kilobytes: number\n"),
+        ("finished =", "finished: boolean"),
+        ("previous =", "previous: \"incremental\"|\"generational\""),
+        ("zero =", "zero: integer"),
+        ("seed =", "seed: integer"),
+    ] {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(SERVER, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+}
+
+#[test]
+fn protected_calls_return_what_their_function_returns() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@return integer, string
+local function both() return 1, 'a' end
+local ok, text = pcall(tostring, 1)
+local fine, count, name = pcall(both)
+local handled, first = xpcall(both, debug.traceback)
+local failed, problem = pcall(error, 'x')
+local found, module = pcall(require, 'table.new')
+print(ok, text, fine, count, name, handled, first, failed, problem, found, module)
+";
+    client.open_with(CLIENT, text);
+    for (needle, expected) in [
+        ("ok, text", "ok: boolean"),
+        ("text =", "text: string"),
+        ("count, name", "count: integer"),
+        ("name =", "name: string"),
+        ("first =", "first: integer"),
+        ("problem =", "problem: any"),
+        ("module =", "module: any"),
+    ] {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(expected), "{needle}: expected {expected:?} in {hover}");
+    }
+}
+
+#[test]
+fn modules_that_no_file_provides_are_unknown() {
+    let mut client = Client::start(fixture_root());
+    let text = "local newTable = require('table.new')
+newTable = function() return {} end
+print(newTable)
+";
+    client.open_with(CLIENT, text);
+    let hover = client.hover_text(CLIENT, 0, 7);
+    assert!(hover.contains("newTable: unknown"), "{hover}");
+    assert_eq!(findings(&mut client, CLIENT, &["cast-local-type"]), [], "as lua-language-server reads it");
+}
+
+#[test]
+fn values_of_unrelated_classes_are_reported() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Probe.Plain
+---@field a number
+---@class Probe.Other
+---@field b string
+---@class Probe.Base
+---@class Probe.Child : Probe.Base
+
+---@param other Probe.Other
+local function takesOther(other) print(other) end
+---@param base Probe.Base
+local function takesBase(base) print(base) end
+---@param v vector4
+local function takesVector4(v) print(v) end
+---@param t table
+local function takesTable(t) print(t) end
+---@param either Probe.Other|Probe.Plain
+local function takesEither(either) print(either) end
+
+---@type Probe.Plain
+local plain = { a = 1 }
+---@type Probe.Child
+local child = {}
+takesOther(plain)
+takesBase(child)
+takesVector4(vector2(1, 2))
+takesTable(plain)
+takesEither(plain)
+takesOther({ b = 'x' })
+---@type Probe.Other
+local stored = plain
+---@return Probe.Other
+local function give() return plain end
+print(stored, give)
+";
+    client.open_with(CLIENT, text);
+    let line = |needle: &str| pos(text, needle, 0).0 as u64;
+    let codes = ["param-type-mismatch", "assign-type-mismatch", "return-type-mismatch"];
+    let mut found = findings(&mut client, CLIENT, &codes);
+    found.sort_by_key(|(_, line, _)| *line);
+    assert_eq!(
+        found,
+        [
+            (
+                "param-type-mismatch".to_string(),
+                line("takesOther(plain)"),
+                "Cannot assign `Probe.Plain` to parameter `other` of type `Probe.Other`".to_string()
+            ),
+            (
+                "param-type-mismatch".to_string(),
+                line("takesVector4(vector2"),
+                "Cannot assign `vector2` to parameter `v` of type `vector4`".to_string()
+            ),
+            (
+                "assign-type-mismatch".to_string(),
+                line("local stored"),
+                "Cannot assign `Probe.Plain` to `stored` of type `Probe.Other`".to_string()
+            ),
+            (
+                "return-type-mismatch".to_string(),
+                line("return plain"),
+                "Cannot return `Probe.Plain` as return value #1 of type `Probe.Other`".to_string()
+            ),
+        ],
+        "as in lua-language-server, a subclass, `table`, a union that lists the class and a table constructor pass"
+    );
+}
+
+#[test]
+fn generic_classes_and_values_from_exports_are_class_checked_with_strict() {
+    let mut client = Client::start(fixture_root());
+    client.open_with(
+        "shop/server.lua",
+        "---@class Shop.Crate\n---@field label string\n\n---@return Shop.Crate?\nlocal function getCrate() end\nexports('GetCrate', getCrate)\n",
+    );
+    let text = "\
+---@class Own.Crate
+---@field label string
+---@class Own.Typed<T> : promise
+
+---@param crate Own.Crate
+local function use(crate) print(crate) end
+
+---@type Own.Crate?
+local annotated = exports.shop:GetCrate()
+local held = exports.shop:GetCrate()
+if held then use(held) end
+---@type Own.Typed<string>
+local typed = promise.new()
+print(annotated, typed)
+";
+    client.open_with(SERVER, text);
+    let codes = ["param-type-mismatch", "assign-type-mismatch"];
+    let found = findings(&mut client, SERVER, &codes);
+    assert!(
+        found.is_empty(),
+        "as lua-language-server, which does not see exports or compare generic classes: {found:?}"
+    );
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "qbxLua": { "diagnostics": { "strict": true } } } }),
+    );
+    let line = |needle: &str| pos(text, needle, 0).0 as u64;
+    let mut found = findings(&mut client, SERVER, &codes);
+    found.sort_by_key(|(_, line, _)| *line);
+    assert_eq!(
+        found,
+        [
+            (
+                "assign-type-mismatch".to_string(),
+                line("local annotated"),
+                "Cannot assign `Shop.Crate?` to `annotated` of type `Own.Crate?`".to_string()
+            ),
+            (
+                "param-type-mismatch".to_string(),
+                line("use(held)"),
+                "Cannot assign `Shop.Crate` to parameter `crate` of type `Own.Crate`".to_string()
+            ),
+            (
+                "assign-type-mismatch".to_string(),
+                line("local typed"),
+                "Cannot assign `promise` to `typed` of type `Own.Typed<string>`".to_string()
+            ),
+        ],
+        "with `strict` they are checked as other values are"
+    );
+}
+
+#[test]
+fn declared_locals_take_the_class_of_the_value_they_are_given() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Probe.TablePoint
+---@field x number
+---@alias Probe.Point vector3|vector4|Probe.TablePoint
+
+---@param v vector3
+local function takesVector(v) print(v) end
+
+---@param point Probe.Point
+---@return vector3
+local function toVector3(point) return vector3(point.x, 0, 0) end
+
+---@param point Probe.Point
+local function viaParam(point)
+    point = toVector3(point)
+    takesVector(point)
+end
+
+---@param given Probe.Point
+local function viaTyped(given)
+    ---@type Probe.Point
+    local typed = given
+    typed = toVector3(typed)
+    takesVector(typed)
+end
+print(viaParam, viaTyped)
+";
+    client.open_with(CLIENT, text);
+    for needle in ["point)\nend", "typed)\nend"] {
+        let (l, c) = pos(text, needle, 0);
+        let hover = client.hover_text(CLIENT, l, c);
+        assert!(hover.contains(": vector3"), "{needle}: {hover}");
+    }
+    let found = findings(&mut client, CLIENT, &["param-type-mismatch"]);
+    assert!(found.is_empty(), "as lua-language-server narrows them: {found:?}");
+}
+
+#[test]
+fn methods_take_the_self_their_doc_comment_declares() {
+    let mut client = Client::start(fixture_root());
+    let text = "\
+---@class Probe.Zone
+---@field init? fun(self: Probe.Zone)
+local Zone = {}
+
+---@class Probe.ClientZone : Probe.Zone
+---@field extra number
+
+---@param zone Probe.ClientZone
+local function register(zone) print(zone) end
+
+---@param self Probe.ClientZone
+function Zone:init()
+    register(self)
+end
+print(Zone)
+";
+    client.open_with(CLIENT, text);
+    let (l, c) = pos(text, "self)\nend", 0);
+    let hover = client.hover_text(CLIENT, l, c);
+    assert!(hover.contains("self: Probe.ClientZone"), "{hover}");
+    let found = findings(&mut client, CLIENT, &["param-type-mismatch"]);
+    assert!(found.is_empty(), "as lua-language-server reads `---@param self`: {found:?}");
 }

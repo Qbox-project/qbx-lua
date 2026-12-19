@@ -12,11 +12,11 @@
 
 use std::cell::{OnceCell, RefCell};
 
-use qbx_fivem_data::native;
+use qbx_fivem_data::{native, Native};
 use qbx_lua_analysis::scope::{Local, LocalId, Resolution, Resolved};
 use qbx_lua_syntax::ast::*;
 use qbx_lua_syntax::visit::{self, Visitor};
-use qbx_lua_syntax::{NumberValue, Span};
+use qbx_lua_syntax::{NumberValue, SmolStr, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::class_tables::{Classes, Key};
@@ -30,7 +30,7 @@ const MAX_DEPTH: u32 = 16;
 /// Each `==` and `~=` of `chunk` whose sides share no value, with a message naming both types and
 /// the answer the comparison always gives.
 pub fn impossible_comparisons(infer: &Infer, chunk: &Chunk) -> Vec<(Span, String)> {
-    let mut finder = Finder { declared: Declared::through_calls(infer), out: Vec::new() };
+    let mut finder = Finder { declared: Declared::comparing(infer), out: Vec::new() };
     finder.visit_block(&chunk.block);
     finder.out
 }
@@ -59,6 +59,8 @@ pub struct Declared<'a, 'b> {
     through_calls: bool,
     /// Where the expression that each `--[[@as T]]` casts starts, by where it ends.
     cast_starts: OnceCell<FxHashMap<u32, u32>>,
+    /// Whether a native documented as `boolean` returns `boolean|integer`; see `Declared::comparing`.
+    widens_native_booleans: bool,
     /// The table whose sequence each numeric `for` variable walks, by the variable.
     sequences: OnceCell<FxHashMap<LocalId, LocalId>>,
     /// The types the locals read so far are declared with.
@@ -81,6 +83,7 @@ impl<'a, 'b> Declared<'a, 'b> {
             returned_nils: false,
             annotations_only: false,
             through_calls: false,
+            widens_native_booleans: false,
             cast_starts: OnceCell::new(),
             sequences: OnceCell::new(),
             declarations: RefCell::default(),
@@ -117,6 +120,15 @@ impl<'a, 'b> Declared<'a, 'b> {
         Self { annotations_only: true, ..Self::new(infer) }
     }
 
+    /// Reads a native documented as `boolean` as returning `boolean|integer`, for comparisons: its
+    /// Lua wrapper gives `1` instead of `true`, so code compares its result with either. Everywhere
+    /// else it gives a `boolean`, as lua-language-server reads it. With `strict`, a native gives
+    /// what the runtime of its resource returns, `1|false` or `boolean`, as `Infer::native_result`
+    /// reads it. Guards hold across calls as `through_calls` takes them.
+    fn comparing(infer: &'a Infer<'b>) -> Self {
+        Self { widens_native_booleans: true, ..Self::through_calls(infer) }
+    }
+
     /// The type of `expr` as far as it is declared, and `unknown` beyond that.
     pub fn of(&self, expr: &Expr) -> Type {
         self.declared(expr, 0)
@@ -141,7 +153,7 @@ impl<'a, 'b> Declared<'a, 'b> {
                         false => Type::union(types),
                     }
                 }
-                _ => self.of(expr),
+                _ => self.global(&name.text),
             },
             ExprKind::Field { base, name, .. } => self.field(base, &Key::Name(&name.text), true, 0),
             ExprKind::Index { base, index, .. } => match index.as_string() {
@@ -164,7 +176,7 @@ impl<'a, 'b> Declared<'a, 'b> {
         match &expr.kind {
             ExprKind::Name(name) => match self.infer.ctx.resolution.resolve_at(name.span.start) {
                 Some(Resolved::Local(id)) => self.local(id, name.span.start, depth),
-                _ => self.global(&name.text),
+                _ => self.narrowed_global(name),
             },
             ExprKind::Field { base, name, .. } => {
                 self.narrowed_field(expr, self.field(base, &Key::Name(&name.text), true, depth))
@@ -462,11 +474,25 @@ impl<'a, 'b> Declared<'a, 'b> {
         }
     }
 
-    /// The type of a global typed as one class by everything that sets it. Its other values are
+    /// The type of the global `name` where it is read, as `global` declares it, without what the
+    /// guards around the read rule out, as for a local.
+    fn narrowed_global(&self, name: &Name) -> Type {
+        let ty = self.global(&name.text);
+        match ty.is_unknown() {
+            true => ty,
+            false => self.infer.global_narrowed(&name.text, name.span.start, ty, self.through_calls),
+        }
+    }
+
+    /// The type of a global that its definitions declare: the one their `---@type` or `---@class`
+    /// lines agree on, as lua-language-server lets a declared type win over the values assigned
+    /// elsewhere, or else a class that everything that sets it types it as. Its other values are
     /// inferred from what is assigned to it. With `strict`, as TypeScript reads a declared global, a
-    /// class that one of them declares wins, as it does for the type of the global, so
-    /// `---@type Settings` above `Config = {}` types `Config` beside a `Config = Config or {}`.
+    /// class that the value of one of them has wins, as it does for the type of the global.
     fn global(&self, name: &str) -> Type {
+        if let Some(ty) = self.infer.annotated_global(name) {
+            return ty;
+        }
         let symbols = self.infer.index.globals_named(name, self.classes.file());
         if self.infer.strict() {
             let preferred = self.infer.preferred_global(&symbols).map(|(_, symbol)| &symbol.ty);
@@ -484,14 +510,14 @@ impl<'a, 'b> Declared<'a, 'b> {
         }
     }
 
-    /// The type that an assignment to `target` has to store: what its local is declared with,
-    /// whatever it holds before, or the declared type of the field or entry it sets, which no guard
-    /// narrows, as the `{ name: string }` that `list[#list + 1]` of a `{ name: string }[]` takes.
+    /// The type that an assignment to `target` has to store: what its local or global is declared
+    /// with, whatever it holds before, or the declared type of the field or entry it sets, which no
+    /// guard narrows, as the `{ name: string }` that `list[#list + 1]` of a `{ name: string }[]` takes.
     pub fn target(&self, target: &Expr) -> Type {
         match &target.kind {
             ExprKind::Name(name) => match self.infer.ctx.resolution.resolve_at(name.span.start) {
                 Some(Resolved::Local(id)) => self.declaration(id),
-                _ => self.of(target),
+                _ => self.global(&name.text),
             },
             ExprKind::Field { base, name, .. } => self.entry(base, &Key::Name(&name.text)),
             ExprKind::Index { base, index, .. } => match index.as_string() {
@@ -577,10 +603,10 @@ impl<'a, 'b> Declared<'a, 'b> {
         sequences.get(&var) == Some(&table)
     }
 
-    /// What `call` returns when its function declares it. A native documented as `boolean` can
-    /// give scripts `1` instead of `true`, so code compares its result with either. With
-    /// `annotations_only`, the declared types of the arguments bind the generics of a generic, so
-    /// `assert(Entities[id])` declares nothing for a table no annotation types.
+    /// What `call` returns when its function declares it, with `boolean|integer` for the `boolean`
+    /// of a native when `widens_native_booleans` asks for it without `strict`. With `annotations_only`,
+    /// the declared types of the arguments bind the generics of a generic, so `assert(Entities[id])`
+    /// declares nothing for a table no annotation types.
     fn returned(&self, call: &Expr) -> Option<Vec<Type>> {
         let declared = match self.annotations_only {
             true => self.generic_returns(call).or_else(|| self.infer.annotated_returns(call)),
@@ -590,7 +616,7 @@ impl<'a, 'b> Declared<'a, 'b> {
             .or_else(|| self.callback_returns(call))
             .or_else(|| self.generic_returns(call))
             .or_else(|| self.returned_nils(call))?;
-        if !self.is_native_call(call) {
+        if !self.widens_native_booleans || self.infer.strict() || !self.is_native_call(call) {
             return Some(values);
         }
         let as_returned = |ty: Type| match ty {
@@ -645,17 +671,7 @@ impl<'a, 'b> Declared<'a, 'b> {
 
     /// Whether `call` reaches its function through `exports`, as `exports.res:Fn()` does.
     fn through_exports(&self, call: &Expr) -> bool {
-        let mut root = match &call.kind {
-            ExprKind::Call { callee, .. } => &**callee,
-            ExprKind::MethodCall { base, .. } => &**base,
-            _ => return false,
-        };
-        while let ExprKind::Field { base, .. } | ExprKind::Index { base, .. } = &root.unparen().kind {
-            root = base;
-        }
-        let ExprKind::Name(name) = &root.unparen().kind else { return false };
-        name.text == "exports"
-            && matches!(self.infer.ctx.resolution.resolve_at(name.span.start), Some(Resolved::Global(_)))
+        self.infer.calls_through_exports(call)
     }
 
     fn is_native_call(&self, call: &Expr) -> bool {
@@ -665,15 +681,28 @@ impl<'a, 'b> Declared<'a, 'b> {
     /// Whether `callee` names a native, or a local that holds one as `local IsCamActive = IsCamActive`
     /// does.
     pub fn is_native(&self, callee: &Expr, depth: u32) -> bool {
-        let ExprKind::Name(name) = &callee.unparen().kind else { return false };
+        self.native_name(callee, depth).is_some()
+    }
+
+    /// The native that `callee` names, as `is_native` finds it, as code on the side of the file
+    /// calls it.
+    pub fn native_called(&self, callee: &Expr) -> Option<Native> {
+        let name = self.native_name(callee, 0)?;
+        native(&name).map(|found| found.on(self.infer.side()))
+    }
+
+    fn native_name(&self, callee: &Expr, depth: u32) -> Option<SmolStr> {
+        let ExprKind::Name(name) = &callee.unparen().kind else { return None };
         let ctx = self.infer.ctx;
         let Some(Resolved::Local(id)) = ctx.resolution.resolve_at(name.span.start) else {
-            return self.infer.index.globals_named(&name.text, self.classes.file()).is_empty()
+            let global = self.infer.index.globals_named(&name.text, self.classes.file()).is_empty()
                 && native(&name.text).is_some();
+            return global.then(|| name.text.clone());
         };
-        let Some(Decl::Local { stmt, index }) = ctx.decl(ctx.resolution.local(id).decl.start) else { return false };
-        let StmtKind::Local { exprs, in_unpack: false, .. } = &stmt.kind else { return false };
-        depth < MAX_DEPTH && exprs.get(*index).is_some_and(|value| self.is_native(value, depth + 1))
+        let Some(Decl::Local { stmt, index }) = ctx.decl(ctx.resolution.local(id).decl.start) else { return None };
+        let StmtKind::Local { exprs, in_unpack: false, .. } = &stmt.kind else { return None };
+        let value = exprs.get(*index).filter(|_| depth < MAX_DEPTH)?;
+        self.native_name(value, depth + 1)
     }
 }
 

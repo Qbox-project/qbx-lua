@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use qbx_fivem_data::{native, Side};
+use qbx_fivem_data::{native, Native, Side};
 use qbx_lua_syntax::ast::{AttribName, Expr, ExprKind, FuncBody, Name, StmtKind};
 use qbx_lua_syntax::{Comment, SmolStr};
 use qbx_luacats::luacats::{parse_doc_lines, DocGroup};
@@ -51,27 +51,45 @@ pub fn undocumented(func: &FuncBody, is_method: bool) -> Arc<FunType> {
 }
 
 /// What the runtime defines at the dotted `path` for code on `side`, as one more definition of a
-/// global function: the signature of a function of the stubs or of a native, `Some(None)` for another
-/// runtime value, and `None` where the runtime defines nothing.
-pub fn runtime_definition(path: &str, side: Option<Side>) -> Option<Option<Arc<FunType>>> {
-    if let Some(fun) = builtins().function(path) {
+/// global function: the signature of a function of the stubs or of a native, read `strict`ly or
+/// not, `Some(None)` for another runtime value, and `None` where the runtime defines nothing.
+pub fn runtime_definition(path: &str, side: Option<Side>, strict: bool) -> Option<Option<Arc<FunType>>> {
+    if let Some(fun) = builtins().functions(path, side).next() {
         return Some(Some(fun.clone()));
     }
     if let Some(native) = native(path) {
-        let params = native.on(side).params();
-        let params = params.map(|(name, ty, optional)| Param {
-            name: name.into(),
-            ty: parse_type(ty),
-            optional,
-            ..Param::default()
-        });
-        return Some(Some(Arc::new(FunType { params: params.collect(), ..FunType::default() })));
+        return Some(Some(native_signature(native.on(side).strictly(strict))));
     }
     let defined = match path.split_once('.') {
-        Some((table, field)) => builtins().get(table).is_some_and(|global| global.fields.contains(field)),
+        Some((table, field)) => builtins().get(table).is_some_and(|global| global.has_field(field)),
         None => builtins().get(path).is_some(),
     };
     defined.then_some(None)
+}
+
+/// The parameters of a native, as the native data declares them, for counting the arguments a call
+/// passes.
+pub fn native_signature(native: Native) -> Arc<FunType> {
+    let params = native.params().map(|(name, ty, optional)| Param {
+        name: name.into(),
+        ty: parse_type(ty),
+        optional,
+        ..Param::default()
+    });
+    Arc::new(FunType { params: params.collect(), ..FunType::default() })
+}
+
+/// The signature of `Citizen.InvokeNative` for a call that invokes `native`: its hash, and then the
+/// parameters that `Native::invoke_params` lists, each pointer with the type of the value it holds.
+pub fn invoke_signature(native: Native) -> Arc<FunType> {
+    let hash = Param { name: "hash".into(), ty: parse_type("integer"), ..Param::default() };
+    let params = native.invoke_params().map(|param| Param {
+        name: param.name.into(),
+        ty: parse_type(param.ty),
+        optional: param.optional,
+        ..Param::default()
+    });
+    Arc::new(FunType { params: std::iter::once(hash).chain(params).collect(), ..FunType::default() })
 }
 
 /// The variable an `a.b.c` or `a['b']` chain starts from, and the field names after it.

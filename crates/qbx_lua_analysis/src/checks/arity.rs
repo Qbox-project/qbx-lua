@@ -1,22 +1,25 @@
 use std::sync::Arc;
 
-use qbx_fivem_data::Side;
+use qbx_fivem_data::{native, ArgKind, InvokeParam, Native, ParamKind, Side, WrapperParam};
 use qbx_lua_syntax::ast::*;
 use qbx_lua_syntax::visit::{self, Visitor};
-use qbx_lua_syntax::{SmolStr, Span};
+use qbx_lua_syntax::{NumberValue, SmolStr, Span};
 use qbx_luacats::luacats::{applies_on, parse_doc_lines};
 use qbx_luacats::types::{FunType, Type};
 use rustc_hash::FxHashMap;
 
 use super::crossfile::{passed_count, plural};
 use super::{FileInput, Sink};
-use crate::env::leading_doc_lines;
+use crate::diagnostic::{Fix, TextEdit};
+use crate::env::{builtins, leading_doc_lines};
+use crate::invoke;
 use crate::project::ResourceEnv;
 use crate::rules;
 use crate::scope::{LocalId, LocalKind, Resolved};
 use crate::side_guard::SideRegions;
 use crate::signature::{
-    defined, global_aliases, global_key, member_path, most_arguments, runtime_definition, undocumented, Requirement,
+    defined, global_aliases, global_key, member_path, most_arguments, native_signature, runtime_definition,
+    undocumented, Requirement,
 };
 
 /// Every value assigned to a local or to a field of a local table, by local and dotted field path.
@@ -111,13 +114,72 @@ impl<'i, 'a> Callees<'i, 'a> {
             return None;
         }
         let mut defs: Vec<_> = self.env().function_defs(path, side).map(|def| def.cloned()).collect();
-        // What the runtime and `---@extend` lines define counts beside the definitions, so a
-        // native or a function the resource does not define keeps the signatures it has.
+        // What the runtime defines counts beside the definitions, so a native or a runtime
+        // function keeps the signatures it has, and alone where the workspace defines nothing.
+        if defs.is_empty() {
+            defs = self.runtime_defs(path, side);
+        } else {
+            defs.extend(runtime_definition(path, side, self.input.config.strict()));
+        }
+        // What `---@extend` lines add counts beside the definitions, so a native or a function
+        // the resource does not define keeps the signatures it has.
         if !defs.is_empty() {
-            defs.extend(runtime_definition(path, side));
             defs.extend(self.env().extension_defs(path, side).map(|fun| Some(fun.clone())));
         }
         Some(defs)
+    }
+
+    /// The signatures of the runtime function at `path` that the workspace does not define: those
+    /// its stub declares, such as the `n` that `string.rep` requires, or else those of the native of
+    /// that name, whose optional parameters a call may leave out, fewer with `strict`.
+    fn runtime_defs(&self, path: &str, side: Option<Side>) -> Vec<Option<Arc<FunType>>> {
+        let stubs: Vec<_> = builtins().functions(path, side).map(|fun| Some(fun.clone())).collect();
+        if !stubs.is_empty() {
+            return stubs;
+        }
+        self.runtime_native(path, side).map(|found| vec![Some(native_signature(found))]).unwrap_or_default()
+    }
+
+    /// The native that a call of the global at `path` runs, when no stub declares a runtime function
+    /// of that name, read as the file's `strict` reads it.
+    fn runtime_native(&self, path: &str, side: Option<Side>) -> Option<Native> {
+        if builtins().functions(path, side).next().is_some() {
+            return None;
+        }
+        let available = |found: &Native| found.side.is_available_on(side.unwrap_or(Side::Shared));
+        native(path).filter(available).map(|found| found.on(side).strictly(self.input.config.strict()))
+    }
+
+    /// The native whose signature `signatures` gives a call of `root.fields`: a global that the
+    /// workspace does not define.
+    fn native_called(&self, call: &Expr, root: &Name, fields: &[&str]) -> Option<Native> {
+        if !matches!(self.input.resolution.resolve_at(root.span.start)?, Resolved::Global(_)) || self.env().opaque {
+            return None;
+        }
+        let side = self.regions.effective(call.span.start, self.input.side);
+        let path = global_key(&root.text, fields)?;
+        if self.env().function_defs(&path, side).next().is_some() {
+            return None;
+        }
+        self.runtime_native(&path, side)
+    }
+
+    /// The native that a call of `callee`, a function of `invoke::INVOKERS` whose root is `root`, with
+    /// `args` invokes by its hash, read as the file's `strict` reads it.
+    fn invoked_native(&self, callee: &Expr, root: &Name, args: &[Expr]) -> Option<Native> {
+        if !matches!(self.input.resolution.resolve_at(root.span.start)?, Resolved::Global(_)) {
+            return None;
+        }
+        invoke::invoked_native(callee, args).map(|native| native.strictly(self.input.config.strict()))
+    }
+
+    /// What `arg`, passed to a native, is: as the types of the language server tell, or else as its
+    /// syntax shows.
+    fn arg_kind(&self, arg: &Expr) -> ArgKind {
+        match self.input.native_arg {
+            Some(kind) => kind(arg),
+            None => written_kind(self.input, arg),
+        }
     }
 
     /// The function types that the functions `call` may run declare for its argument at
@@ -308,47 +370,179 @@ impl Calls<'_, '_, '_, '_> {
         span: Span,
         display: &str,
     ) {
+        if let ExprKind::Call { callee, .. } = &call.kind {
+            if let Some(native) = self.callees.invoked_native(callee, root, args) {
+                return self.invoked(native, args, span, display);
+            }
+        }
         // Any definition or overload may be the one that runs.
         let Some(signatures) = self.callees.signatures(call, root, fields) else { return };
         let signatures: Vec<&FunType> = signatures.iter().map(|fun| fun.as_ref()).collect();
-        self.missing(&signatures, args, via_colon, span, display);
-        self.redundant(&signatures, args, via_colon, display);
+        let native = self.callees.native_called(call, root, fields);
+        self.missing(&signatures, args, via_colon, span, display, native);
+        self.redundant(&signatures, call, native, via_colon, display);
     }
 
     /// `missing-parameter`, for the signature that needs the fewest arguments. A call at the end
-    /// passes as many values as it gives, which only the language server tells.
-    fn missing(&mut self, signatures: &[&FunType], args: &[Expr], via_colon: bool, span: Span, display: &str) {
+    /// passes as many values as it gives, which only the language server tells. A vector passed to
+    /// a `native` fills a parameter for each of its parts where the runtime spreads it, and one
+    /// with `strict`.
+    fn missing(
+        &mut self,
+        signatures: &[&FunType],
+        args: &[Expr],
+        via_colon: bool,
+        span: Span,
+        display: &str,
+        native: Option<Native>,
+    ) {
         let given = |last: &Expr| match last.is_call() {
             true => self.callees.input.value_count.and_then(|count| count(last)),
             false => None,
         };
         let passed = passed_count(args, 0).or_else(|| Some(args.len() - 1 + given(args.last()?)?));
         let Some(passed) = passed else { return };
+        let (filled, most) = match native.filter(|_| passed == args.len()) {
+            Some(native) => self.native_filled(native, args),
+            None => (passed, passed),
+        };
         let env = self.callees.env();
         let alias = |name: &str| env.alias(name);
         let least = signatures
             .iter()
             .map(|fun| Requirement::of(fun, via_colon, &alias))
             .min_by_key(|requirement| requirement.arguments);
-        let Some(least) = least.filter(|least| passed < least.arguments) else { return };
-        let missing = match least.first_missing(passed) {
+        let Some(least) = least.filter(|least| most < least.arguments) else { return };
+        let missing = match least.first_missing(filled) {
             Some(param) => format!("'{}' ({})", param.name, param.ty),
             None => "'self' (call it with ':')".to_string(),
         };
         self.sink.report(
             rules::MISSING_PARAMETER,
             span,
-            format!(
-                "'{display}' is called with {passed} argument{}, but needs {}; {missing} will be nil",
-                plural(passed),
-                least.arguments
-            ),
+            match filled == passed {
+                true => format!(
+                    "'{display}' is called with {passed} argument{}, but needs {}; {missing} will be nil",
+                    plural(passed),
+                    least.arguments
+                ),
+                false => format!(
+                    "'{display}' is called with {passed} argument{}, which fill {filled} parameters, but needs {}; \
+                     {missing} will be nil",
+                    plural(passed),
+                    least.arguments
+                ),
+            },
         );
+    }
+
+    /// How many parameters of `native` `args` fill, and how many they may fill at most: the runtime
+    /// spreads a vector over a parameter for each of its parts, unless the fxv2 natives read the
+    /// arguments or `strict` reads them as the fxv2 natives do, and an argument of no known kind for
+    /// a number parameter may be a vector of up to four parts.
+    fn native_filled(&self, native: Native, args: &[Expr]) -> (usize, usize) {
+        let fxv2 = self.callees.input.resource.is_some_and(|resource| resource.fxv2_natives);
+        if fxv2 || self.callees.input.config.strict() {
+            return (args.len(), args.len());
+        }
+        let kinds: Vec<ArgKind> = args.iter().map(|arg| self.callees.arg_kind(arg)).collect();
+        let spread = native.spread(&kinds);
+        let taken: Vec<WrapperParam> =
+            native.wrapper_params().filter(|param| param.kind != ParamKind::Filled).collect();
+        let widest: Vec<ArgKind> = kinds
+            .iter()
+            .zip(&spread.targets)
+            .map(|(kind, &target)| match kind {
+                ArgKind::Unknown if taken.get(target).is_some_and(WrapperParam::takes_parts) => ArgKind::Vector(4),
+                kind => *kind,
+            })
+            .collect();
+        (spread.filled, native.spread(&widest).filled)
+    }
+
+    /// `missing-parameter` and `redundant-parameter` for a call of `Citizen.InvokeNative` that
+    /// invokes `native`, whose arguments after the hash fill the parameters that
+    /// `Native::invoke_params` lists: a result marker fills none, and a vector one for each of its
+    /// parts, as `Citizen.InvokeNative` spreads it whatever the manifest and `strict` say. A value of
+    /// no known kind for a number parameter may be a vector of up to four parts.
+    fn invoked(&mut self, native: Native, args: &[Expr], span: Span, display: &str) {
+        let params: Vec<InvokeParam> = native.invoke_params().collect();
+        // A table or a function takes a form that the Lua wrapper would make of it.
+        if params.iter().any(|param| matches!(param.kind, ParamKind::Object | ParamKind::Function)) {
+            return;
+        }
+        let passed = args.get(1..).unwrap_or_default();
+        let (mut filled, mut most, mut open, mut beyond) = (0, 0, false, None);
+        for (i, arg) in passed.iter().enumerate() {
+            let (least, widest) = match invoke::marker(arg) {
+                Some(marker) => (marker.slots(), marker.slots()),
+                None if i + 1 == passed.len() && arg.is_multi_value() => {
+                    let count = arg.is_call().then(|| self.callees.input.value_count.and_then(|count| count(arg)));
+                    let count = count.flatten();
+                    open = count.is_none();
+                    (count.unwrap_or(1), count.unwrap_or(1))
+                }
+                None => match self.callees.arg_kind(arg) {
+                    ArgKind::Vector(parts) => (usize::from(parts), usize::from(parts)),
+                    ArgKind::Unknown if params.get(filled).is_some_and(|param| param.ty == "number") => (1, 4),
+                    _ => (1, 1),
+                },
+            };
+            if least > 0 && filled >= params.len() && beyond.is_none() {
+                beyond = Some(i);
+            }
+            filled += least;
+            most += widest;
+        }
+        let name = native.name;
+        let required = params.iter().rposition(|param| !param.optional).map_or(0, |last| last + 1);
+        if let Some(param) = params[filled.min(required)..required].iter().find(|param| !param.optional) {
+            if !open && most < required {
+                let unset = if param.is_pointer() { "a null pointer" } else { "0" };
+                self.sink.report(
+                    rules::MISSING_PARAMETER,
+                    span,
+                    format!(
+                        "'{display}' passes {filled} value{} to '{name}', which needs {required}; '{}' ({}) will be {unset}",
+                        plural(filled),
+                        param.name,
+                        param.ty
+                    ),
+                );
+            }
+        }
+        // Pointer markers after a last parameter that is a pointer fill the struct it points to, as
+        // FiveM keeps the values of pointer markers next to each other: `GetPedHeadBlendData` takes
+        // one for each field.
+        let fields = params.last().is_some_and(InvokeParam::is_pointer)
+            && beyond.is_some_and(|i| passed[i..].iter().all(|arg| invoke::marker(arg).is_some()));
+        if let (Some(first), Some(last), false) = (beyond.map(|i| &passed[i]), passed.last(), fields) {
+            self.sink.report(
+                rules::REDUNDANT_PARAMETER,
+                first.span.to(last.span),
+                format!(
+                    "'{display}' passes {filled} value{} to '{name}', which takes at most {}",
+                    plural(filled),
+                    params.len()
+                ),
+            );
+        }
     }
 
     /// `redundant-parameter`, for the signature that takes the most arguments, at the arguments
     /// after them. A call or `...` among those counts as one argument.
-    fn redundant(&mut self, signatures: &[&FunType], args: &[Expr], via_colon: bool, display: &str) {
+    /// For a call of a `native`, the arguments after them may go to the parameters that only the
+    /// game native takes, which the Lua wrapper drops but `Citizen.InvokeNative` passes, and the
+    /// call is offered as a call of it.
+    fn redundant(
+        &mut self,
+        signatures: &[&FunType],
+        call: &Expr,
+        native: Option<Native>,
+        via_colon: bool,
+        display: &str,
+    ) {
+        let (ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. }) = &call.kind else { return };
         let mut most = 0;
         for fun in signatures {
             let Some(count) = most_arguments(fun, via_colon) else { return };
@@ -359,11 +553,73 @@ impl Calls<'_, '_, '_, '_> {
             0 => "takes none".to_string(),
             most => format!("takes at most {most}"),
         };
-        self.sink.report(
-            rules::REDUNDANT_PARAMETER,
-            first.span.to(last.span),
-            format!("'{display}' is called with {} argument{}, but {takes}", args.len(), plural(args.len())),
-        );
+        let mut message =
+            format!("'{display}' is called with {} argument{}, but {takes}", args.len(), plural(args.len()));
+        let extras: Vec<InvokeParam> = native.iter().flat_map(Native::extra_params).collect();
+        let passed = extras.get(..args.len() - most).filter(|passed| !passed.is_empty());
+        let fix = match (native, passed) {
+            (Some(native), Some(passed)) => {
+                let named: Vec<String> =
+                    passed.iter().map(|param| format!("`{}` ({})", param.name, param.ty)).collect();
+                message.push_str(&format!(
+                    ": FiveM's Lua function drops the rest, though the game native also takes {}, which \
+                     `Citizen.InvokeNative` passes",
+                    listed(&named)
+                ));
+                self.invoke_fix(call, native, passed)
+            }
+            _ => None,
+        };
+        self.sink.report_with(rules::REDUNDANT_PARAMETER, first.span.to(last.span), message, None, fix);
+    }
+
+    /// The fix that calls `native` through `Citizen.InvokeNative`, which passes its arguments to the
+    /// `extras` that only the game native takes as well, and returns what the Lua wrapper returns,
+    /// as the result marker the wrapper passes tells: none for a `BOOL`, which the default gives.
+    /// The wrapper converts no argument of such a call: it fills no pointer, and hashes no string
+    /// for a `Hash` and turns no other value into text for a `string`.
+    fn invoke_fix(&self, call: &Expr, native: Native, extras: &[InvokeParam]) -> Option<Fix> {
+        let ExprKind::Call { callee, args, style: CallStyle::Paren, .. } = &call.kind else { return None };
+        if extras.iter().any(InvokeParam::is_pointer) {
+            return None;
+        }
+        for (param, arg) in native.wrapper_params().zip(args) {
+            let kind = self.callees.arg_kind(arg);
+            let unchanged = match param.kind {
+                ParamKind::Value => true,
+                ParamKind::Hash => kind != ArgKind::String,
+                ParamKind::String => matches!(kind, ArgKind::String | ArgKind::Zero),
+                ParamKind::Object | ParamKind::Function | ParamKind::Pointer | ParamKind::Filled => false,
+            };
+            if !unchanged {
+                return None;
+            }
+        }
+        let marker = match native.returns_result().then(|| native.returns().next()).flatten() {
+            None | Some("boolean" | "any") => None,
+            Some("number") => Some("Citizen.ResultAsFloat()"),
+            Some("string") => Some("Citizen.ResultAsString()"),
+            Some("vector3") => Some("Citizen.ResultAsVector()"),
+            Some("table") => return None,
+            Some(_) => Some("Citizen.ResultAsInteger()"),
+        };
+        let mut edits = vec![
+            TextEdit { span: callee.span, new_text: "Citizen.InvokeNative".into() },
+            TextEdit { span: Span::empty(args.first()?.span.start), new_text: format!("{}, ", native.hash) },
+        ];
+        if let Some(marker) = marker {
+            edits.push(TextEdit { span: Span::empty(args.last()?.span.end), new_text: format!(", {marker}") });
+        }
+        Some(Fix { title: "Call through Citizen.InvokeNative".into(), edits, suggestion: true })
+    }
+}
+
+/// `names` listed as a sentence does, as "`x`, `y` and `z`".
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -380,5 +636,41 @@ fn function_type<'t>(ty: &Type, alias: &impl Fn(&str) -> Option<&'t Type>, depth
             function_type(alias(name)?, alias, depth + 1)
         }
         _ => None,
+    }
+}
+
+/// What `arg` is as its syntax shows: a literal, a function, a comparison, or the vector that a
+/// constructor such as `vector3(x, y, z)` or a native such as `GetEntityCoords` returns. Anything
+/// else may be a vector, as `a + b` is for vectors.
+fn written_kind(input: &FileInput, arg: &Expr) -> ArgKind {
+    match &arg.unparen().kind {
+        ExprKind::String(_) | ExprKind::Binary { op: BinOp::Concat, .. } => ArgKind::String,
+        ExprKind::Nil | ExprKind::False => ArgKind::Zero,
+        ExprKind::Number(NumberValue::Int(0)) => ArgKind::Zero,
+        ExprKind::Number(NumberValue::Float(value)) if *value == 0.0 => ArgKind::Zero,
+        ExprKind::Number(_) | ExprKind::True | ExprKind::Table(_) => ArgKind::Value,
+        ExprKind::Unary { op: UnOp::Not | UnOp::Len, .. } => ArgKind::Value,
+        ExprKind::Binary { op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, .. } => {
+            ArgKind::Value
+        }
+        ExprKind::Function(_) => ArgKind::Function,
+        ExprKind::Call { callee, .. } => {
+            let ExprKind::Name(name) = &callee.unparen().kind else { return ArgKind::Unknown };
+            if !matches!(input.resolution.resolve_at(name.span.start), Some(Resolved::Global(_))) {
+                return ArgKind::Unknown;
+            }
+            match name.text.as_str() {
+                "vector2" | "vec2" => ArgKind::Vector(2),
+                "vector3" | "vec3" => ArgKind::Vector(3),
+                "vector4" | "vec4" | "quat" => ArgKind::Vector(4),
+                name => match native(name).filter(Native::returns_result).and_then(|n| n.returns().next()) {
+                    Some("vector3") => ArgKind::Vector(3),
+                    Some("string") => ArgKind::String,
+                    Some("any" | "table") | None => ArgKind::Unknown,
+                    Some(_) => ArgKind::Value,
+                },
+            }
+        }
+        _ => ArgKind::Unknown,
     }
 }

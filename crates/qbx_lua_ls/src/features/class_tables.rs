@@ -24,11 +24,15 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::comparisons::Declared;
 use super::unknown_types::is_typed;
 use crate::index::{AliasDef, ClassDef, FileId, ResourceId};
-use crate::infer::{bound_parents, class_bindings, expanded_bindings, substitute, Infer};
+use crate::infer::{bound_parents, class_bindings, expanded_bindings, substitute, Infer, NATIVE_HANDLE_TYPES};
 use crate::luacats::applies_on;
 use crate::types::{DescribedValue, FunType, Param, Shape, Type};
 
 const MAX_DEPTH: u32 = 8;
+
+/// A class, as `Classes::class_of` finds it: its name, the type arguments it is given and the file
+/// whose view of the names decides its declarations.
+type ClassRef = (SmolStr, Vec<Type>, FileId);
 
 /// A table constructor and the class it has to be.
 pub struct ClassTable<'c> {
@@ -266,6 +270,18 @@ impl<'a, 'b> Classes<'a, 'b> {
                 (!self.class_defs(&name, view).is_empty()).then_some((name.text, args, view))
             }
             _ => None,
+        }
+    }
+
+    /// The classes a value of type `ty` may be, as `class_of` finds each type of a union, when every
+    /// type it lists other than `nil` is one. A single class is the only one.
+    pub fn classes_of(&self, ty: &Type, from: FileId) -> Vec<(SmolStr, Vec<Type>, FileId)> {
+        match self.resolve(&ty.without_nil(), from, 0).without_nil() {
+            Type::Union(parts) => {
+                let classes: Option<Vec<_>> = parts.iter().map(|part| self.class_of(part, from)).collect();
+                classes.unwrap_or_default()
+            }
+            one => self.class_of(&one, from).into_iter().collect(),
         }
     }
 
@@ -571,7 +587,15 @@ impl<'a, 'b> Classes<'a, 'b> {
         if depth > MAX_DEPTH || !visited.insert(SmolStr::new(class)) {
             return false;
         }
-        if self.infer.index.declared_members_of(class, self.file()).iter().any(|member| member.name == name) {
+        let index = self.infer.index;
+        if index.declared_members_of(class, self.file()).iter().any(|member| member.name == name) {
+            return true;
+        }
+        // So do the exports of a resource that its `---@class` declares, as `exports.qbx_core = {}`.
+        let sets = |resource: &SmolStr| {
+            index.declared_export_members(resource, self.file()).iter().any(|(_, member)| member.name == name)
+        };
+        if index.export_tables_of(class, self.file()).iter().any(sets) {
             return true;
         }
         let defs = self.class_defs(class, from);
@@ -751,10 +775,143 @@ impl<'a, 'b> Classes<'a, 'b> {
     /// Whether a value of type `given`, inferred in this file, can clearly not be stored where
     /// `expected` is declared in `from`.
     pub fn rejects(&self, expected: &Type, from: FileId, given: &Type) -> bool {
+        self.rejects_value(expected, from, given) || self.class_mismatch(expected, from, given)
+    }
+
+    /// The member of `given`, the type of `value`, that `expected` rejects, as `rejected_part`
+    /// finds it. Without `strict`, a value that comes through `exports` is not checked for its
+    /// classes: they are those of another resource, which lua-language-server does not see.
+    pub fn rejected_part_of(&self, expected: &Type, from: FileId, given: &Type, value: Option<&Expr>) -> Option<Type> {
+        if self.infer.strict() || !value.is_some_and(|value| self.infer.comes_from_exports(value)) {
+            return self.rejected_part(expected, from, given);
+        }
+        let mut parts = Vec::new();
+        self.flatten(given, self.file(), &mut parts, 0);
+        parts.into_iter().find(|part| self.rejects_value(expected, from, part))
+    }
+
+    /// Whether `expected` rejects `given` as `rejects` does, by the kinds of value and the literals
+    /// alone, for checks that compare classes their own way, as casts do.
+    pub fn rejects_value(&self, expected: &Type, from: FileId, given: &Type) -> bool {
         match (self.kinds(expected, from, 0), self.kinds(given, self.file(), 0)) {
             (Some(wanted), Some(got)) if wanted & got == 0 => true,
             _ => self.literal_mismatch(expected, from, given),
         }
+    }
+
+    /// Whether `given`, a value of a class, is of none of the classes that `expected`, declared in
+    /// `from`, takes and of no subclass of them, where `expected` takes no other table: a `Foo` for
+    /// a `Bar`, or a `vector2` for a `vector4`, as lua-language-server reads classes. A table type, a
+    /// generic, a name of no known class or alias and the names of native handles, which resources
+    /// declare as classes too, leave the class open, and so does a generic class, as
+    /// `TypedPromise<T>` or `Box<string>`, which lua-language-server does not compare either, unless
+    /// `strict` asks for it. A `(partial)` class takes the values `fills` tells, and with `strict` a
+    /// class takes a `(partial)` subclass as `keeps_fields` tells.
+    fn class_mismatch(&self, expected: &Type, from: FileId, given: &Type) -> bool {
+        self.class_mismatch_at(expected, from, given, &mut Vec::new())
+    }
+
+    /// `class_mismatch`, while `assumed` holds the classes and the `(partial)` classes they are being
+    /// compared with, which a class whose fields hold itself meets again and takes to fit.
+    fn class_mismatch_at(
+        &self,
+        expected: &Type,
+        from: FileId,
+        given: &Type,
+        assumed: &mut Vec<(SmolStr, SmolStr)>,
+    ) -> bool {
+        let Some(class) = self.class_of(given, self.file()) else { return false };
+        if NATIVE_HANDLE_TYPES.contains(&class.0.as_str()) {
+            return false;
+        }
+        let mut parts = Vec::new();
+        self.flatten(expected, from, &mut parts, 0);
+        let mut classes = Vec::new();
+        for part in &parts {
+            match part {
+                Type::Nil
+                | Type::Boolean
+                | Type::BooleanLit(_)
+                | Type::Number
+                | Type::Integer
+                | Type::IntLit(_)
+                | Type::Handle(_)
+                | Type::String
+                | Type::StringLit(_)
+                | Type::Function
+                | Type::Fun(_) => {}
+                Type::Named(name, _) if NATIVE_HANDLE_TYPES.contains(&name.as_str()) => return false,
+                Type::Named(..) => match self.class_of(part, from) {
+                    Some((_, args, view)) if !self.infer.strict() && self.is_generic_class(part, &args, view) => {
+                        return false
+                    }
+                    Some(found) => classes.push(found),
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
+        !classes.is_empty()
+            && !classes.iter().any(|expected| match self.extends(&class.0, class.2, &expected.0) {
+                true => !self.infer.strict() || self.keeps_fields(&class, expected),
+                false => self.fills(&class, expected, assumed),
+            })
+    }
+
+    /// Whether every value of `given` is a value of `partial`, as a value of `Partial<Parent>` in
+    /// TypeScript: `partial` is a `(partial)` class, `given` is or extends a parent of it, and it fits
+    /// the fields `partial` declares itself, which it does not have only when they allow `nil`.
+    fn fills(&self, given: &ClassRef, partial: &ClassRef, assumed: &mut Vec<(SmolStr, SmolStr)>) -> bool {
+        let defs = self.class_defs(&partial.0, partial.2);
+        if !defs.iter().any(|(_, def)| def.partial) {
+            return false;
+        }
+        let pair = (given.0.clone(), partial.0.clone());
+        if assumed.contains(&pair) {
+            return true;
+        }
+        assumed.push(pair);
+        let of_parent = defs.iter().any(|(file, def)| {
+            def.parent_types
+                .iter()
+                .filter_map(|parent| self.class_of(parent, *file))
+                .any(|parent| self.extends(&given.0, given.2, &parent.0) || self.fills(given, &parent, assumed))
+        });
+        let fields = self.fields(&given.0, &given.1, given.2);
+        let fills = of_parent
+            && self.required_fields(&partial.0, &partial.1, partial.2).iter().all(|field| {
+                match fields.iter().find(|have| have.name == field.name) {
+                    Some(have) => !self.field_mismatch(field, &have.ty, assumed),
+                    None => self.admits_nil(&field.ty, field.file),
+                }
+            });
+        assumed.pop();
+        fills
+    }
+
+    /// Whether `field` of a `(partial)` class rejects a member of `given`, the type a class it is
+    /// compared with declares for it.
+    fn field_mismatch(&self, field: &ClassField, given: &Type, assumed: &mut Vec<(SmolStr, SmolStr)>) -> bool {
+        let mut parts = Vec::new();
+        self.flatten(given, self.file(), &mut parts, 0);
+        parts.iter().any(|part| {
+            self.rejects_value(&field.ty, field.file, part)
+                || self.class_mismatch_at(&field.ty, field.file, part, assumed)
+        })
+    }
+
+    /// Whether a value of `given`, which `extends` the class `ancestor`, has the fields `ancestor`
+    /// requires: a `(partial)` class only has those it declares itself, as `Partial<Parent>` is no
+    /// `Parent` in TypeScript.
+    fn keeps_fields(&self, given: &ClassRef, ancestor: &ClassRef) -> bool {
+        if given.0 == ancestor.0 || !self.class_defs(&given.0, given.2).iter().any(|(_, def)| def.partial) {
+            return true;
+        }
+        let own = self.required_fields(&given.0, &given.1, given.2);
+        self.required_fields(&ancestor.0, &ancestor.1, ancestor.2).iter().all(|field| {
+            self.admits_nil(&field.ty, field.file)
+                || own.iter().any(|have| have.name == field.name && !self.admits_nil(&have.ty, have.file))
+        })
     }
 
     /// The member of `given`, inferred in this file, that can clearly not be stored where
@@ -766,12 +923,14 @@ impl<'a, 'b> Classes<'a, 'b> {
         parts.into_iter().find(|part| self.rejects(expected, from, part))
     }
 
-    /// How a message shows `given`, of which `expected` rejects `part`: as it is written when `part`
-    /// is a literal that `expected` does not list, like the `'c'` of `'a'|'c'`, and widened to its
-    /// kinds otherwise. A list that a local holds reads as one, as `integer[]` for `{ 1, 2 }`, as a
-    /// hover shows it.
-    pub fn shown(&self, expected: &Type, from: FileId, given: &Type, part: &Type) -> Type {
-        let shown = match self.literal_mismatch(expected, from, part) {
+    /// How a message shows `given`, the type of `value`, of which `expected` rejects `part`: as it is
+    /// written when a declaration gives it, as lua-language-server shows the `1|false` that a
+    /// function returns, or when `part` is a literal that `expected` does not list, like the `'c'`
+    /// of `'a'|'c'`, and widened to its kinds otherwise, as the `5` of `needsString(5)` is an
+    /// `integer`. A list that a local holds reads as one, as `integer[]` for `{ 1, 2 }`, as a hover
+    /// shows it.
+    pub fn shown(&self, expected: &Type, from: FileId, given: &Type, part: &Type, value: Option<&Expr>) -> Type {
+        let shown = match value.is_some_and(reads_declaration) || self.literal_mismatch(expected, from, part) {
             true => given.clone(),
             false => given.widen(),
         };
@@ -841,6 +1000,13 @@ impl<'a, 'b> Classes<'a, 'b> {
         })
     }
 
+    /// Whether `ty`, a class with the type arguments `args` as `view` sees it, is generic: it is
+    /// given type arguments, as `Box<string>`, or declares type parameters, as `Box<T>` does.
+    fn is_generic_class(&self, ty: &Type, args: &[Type], view: FileId) -> bool {
+        let Type::Named(name, _) = ty else { return false };
+        !args.is_empty() || self.class_defs(name, view).iter().any(|(_, def)| !def.generics.is_empty())
+    }
+
     /// Whether `given` is a literal that `expected` lists only other literals for, like `'other'`
     /// for `'male'|'female'`.
     pub fn literal_mismatch(&self, expected: &Type, from: FileId, given: &Type) -> bool {
@@ -892,6 +1058,20 @@ impl<'a, 'b> Classes<'a, 'b> {
     }
 }
 
+/// Whether the type of `value` is what a declaration gives it rather than what it writes out: a
+/// name, a field or a call, as against a literal, an operator or a table constructor.
+pub fn reads_declaration(value: &Expr) -> bool {
+    matches!(
+        value.unparen().kind,
+        ExprKind::Name(_)
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::MethodCall { .. }
+            | ExprKind::Vararg
+    )
+}
+
 /// `given`, the type of the `value` that an assignment stores or a `return` returns, as
 /// `assign-type-mismatch` and `return-type-mismatch` check it: the `nil` that the type of a field it
 /// reads allows does not count, as lua-language-server reads fields, unless `strict` asks for what
@@ -922,7 +1102,7 @@ pub struct TypedTable<'c> {
 
 /// The table constructors of `chunk` typed as a class, as `class_tables` finds them, together with
 /// those typed as a table type, and the class-typed ones that tables of such types hold.
-fn typed_tables<'c>(infer: &Infer, chunk: &'c Chunk) -> (Vec<ClassTable<'c>>, Vec<TypedTable<'c>>) {
+pub(crate) fn typed_tables<'c>(infer: &Infer, chunk: &'c Chunk) -> (Vec<ClassTable<'c>>, Vec<TypedTable<'c>>) {
     let declared = Some(Declared::keeping_annotations(infer));
     let mut finder = Finder { declared, table_types: Some(Vec::new()), ..Finder::new(infer) };
     finder.visit_block(&chunk.block);
@@ -1162,8 +1342,8 @@ fn checked_fields(infer: &Infer, chunk: &Chunk, unknowns: Option<&dyn Fn(&Expr) 
         }
         let given = checked_value(infer, Some(value), given);
         let given = if removes { given.without_nil() } else { given };
-        if let Some(part) = classes.rejected_part(&ty, file, &given) {
-            let shown = classes.shown(&ty, file, &given, &part);
+        if let Some(part) = classes.rejected_part_of(&ty, file, &given, Some(value)) {
+            let shown = classes.shown(&ty, file, &given, &part, Some(value));
             out.push((value.span, format!("Cannot assign `{shown}` to {target} of type `{ty}`")));
         }
     };
@@ -1205,6 +1385,34 @@ fn checked_fields(infer: &Infer, chunk: &Chunk, unknowns: Option<&dyn Fn(&Expr) 
         // entry, and nowhere else, as TypeScript reads it.
         let bracketed = matches!(access.key, Key::Typed(_));
         let removes = |removable: bool| if infer.strict() { removable } else { bracketed };
+        let owners = classes.classes_of(&access.owner, classes.file());
+        if owners.len() > 1 {
+            // A value stored through a union of classes is checked against the field each of them
+            // declares. As lua-language-server reads the field, the value has to fit one of them,
+            // and with `strict`, as TypeScript writes it, each of them.
+            let fields: Vec<(Type, FileId)> = owners
+                .iter()
+                .filter_map(|(class, args, view)| classes.field_type(class, args, *view, &access.key))
+                .collect();
+            let removable = owners
+                .iter()
+                .all(|(class, args, view)| classes.declared_field_type(class, args, *view, &access.key).is_none());
+            if clears && removable {
+                continue;
+            }
+            let removes = removes(removable);
+            let given = checked_value(infer, Some(value), classes.value_type(value));
+            let given = if removes { given.without_nil() } else { given };
+            let rejects =
+                |(ty, file): &&(Type, FileId)| classes.rejected_part_of(ty, *file, &given, Some(value)).is_some();
+            let reported = match (unknowns.is_some(), infer.strict()) {
+                (true, _) => fields.first(),
+                (false, true) => fields.iter().find(rejects),
+                (false, false) => fields.iter().all(|field| rejects(&field)).then(|| fields.first()).flatten(),
+            };
+            check(reported.cloned(), &access.key, value, removes);
+            continue;
+        }
         if let Some((class, args, view)) = classes.class_of(&access.owner, classes.file()) {
             let removable = classes.declared_field_type(&class, &args, view, &access.key).is_none();
             if clears && removable {
