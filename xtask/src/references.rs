@@ -128,11 +128,13 @@ fn string_field(json: &Value, key: &str) -> Result<String> {
 
 fn download(url: &str) -> Result<String> {
     eprintln!("fetching {url}");
-    let response = ureq::get(url)
-        .set("User-Agent", "qbx-lint-reference-generator")
-        .timeout(std::time::Duration::from_secs(30))
-        .call()
-        .map_err(|e| format!("{url}: {e}"))?;
+    let mut request =
+        ureq::get(url).set("User-Agent", "qbx-lint-reference-generator").timeout(std::time::Duration::from_secs(30));
+    let token = std::env::var("GITHUB_TOKEN").unwrap_or_default();
+    if url.starts_with("https://api.github.com/") && !token.is_empty() {
+        request = request.set("Authorization", &format!("Bearer {token}"));
+    }
+    let response = request.call().map_err(|e| format!("{url}: {e}"))?;
     let mut body = String::new();
     response.into_reader().take(MAX_DOWNLOAD + 1).read_to_string(&mut body).map_err(|e| e.to_string())?;
     if body.len() as u64 > MAX_DOWNLOAD {
