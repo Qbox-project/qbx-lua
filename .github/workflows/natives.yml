@@ -31,6 +31,8 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
       - run: cargo xtask natives
       - run: cargo xtask references
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
 
       - name: Summarize changes
         id: diff
